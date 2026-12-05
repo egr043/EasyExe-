@@ -1,0 +1,2317 @@
+from __future__ import annotations
+
+import json
+import os
+import hashlib
+import platform
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import tkinter as tk
+import zipfile
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Any
+
+from dependency_support import (
+    PYINSTALLER_REQUIREMENT,
+    pip_install_plan,
+    python_version_supported,
+    runtime_dependency_root,
+)
+
+APP_NAME = "Easy EXE Builder"
+APP_VERSION = "1.0"
+
+TARGETS: dict[str, str] = {
+    "Windows x86 · 32-bit": "x86",
+    "Windows x64 · 64-bit": "x64",
+    "Windows ARM64": "arm64",
+}
+GO_ARCH = {"x86": "386", "x64": "amd64", "arm64": "arm64"}
+DOTNET_RID = {"x86": "win-x86", "x64": "win-x64", "arm64": "win-arm64"}
+RUST_TARGET = {
+    "x86": "i686-pc-windows-msvc",
+    "x64": "x86_64-pc-windows-msvc",
+    "arm64": "aarch64-pc-windows-msvc",
+}
+CLANG_TARGET_GNU = {
+    "x86": "i686-w64-windows-gnu",
+    "x64": "x86_64-w64-windows-gnu",
+    "arm64": "aarch64-w64-windows-gnu",
+}
+WINDRES_TRIPLETS = {
+    "x86": "i686-w64-mingw32-windres",
+    "x64": "x86_64-w64-mingw32-windres",
+    "arm64": "aarch64-w64-mingw32-windres",
+}
+PE_MACHINE = {"x86": 0x014C, "x64": 0x8664, "arm64": 0xAA64}
+CLANG_TARGET_MSVC = {
+    "x86": "i686-pc-windows-msvc",
+    "x64": "x86_64-pc-windows-msvc",
+    "arm64": "aarch64-pc-windows-msvc",
+}
+PYTHON_EXTENSIONS = {".py", ".pyw"}
+C_EXTENSIONS = {".c", ".cpp", ".cc", ".cxx", ".c++"}
+GO_EXTENSIONS = {".go"}
+RUST_EXTENSIONS = {".rs"}
+CSHARP_EXTENSIONS = {".cs"}
+VB_EXTENSIONS = {".vb"}
+FSHARP_EXTENSIONS = {".fs"}
+ASSEMBLER_EXTENSIONS = {".asm", ".s"}
+MINGW_PREFIX = {
+    "x86": "i686-w64-mingw32",
+    "x64": "x86_64-w64-mingw32",
+    "arm64": "aarch64-w64-mingw32",
+}
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def config_icon_valid(path: Path | None) -> bool:
+    """Return False for missing, inaccessible, empty, or non-ICO icon paths."""
+    if path is None or path.suffix.lower() != ".ico":
+        return False
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def resolve_executable(value: str) -> str | None:
+    """Resolve an executable path, preserving spaces in explicitly entered paths."""
+    value = value.strip().strip('"')
+    if not value:
+        return None
+    candidate = Path(value).expanduser()
+    if candidate.is_file():
+        return str(candidate.resolve())
+    return shutil.which(value)
+
+
+def default_python_executable() -> str:
+    """Find a real Python interpreter when the Builder itself is frozen as an EXE."""
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    launcher = shutil.which("py")
+    if launcher:
+        try:
+            result = run_capture(
+                [launcher, "-3", "-c", "import sys; print(sys.executable)"],
+                timeout=15,
+            )
+            candidate = result.stdout.strip().splitlines()[-1] if result.returncode == 0 and result.stdout.strip() else ""
+            if candidate and Path(candidate).is_file():
+                return str(Path(candidate).resolve())
+        except (OSError, subprocess.SubprocessError, IndexError):
+            pass
+    launcher = shutil.which("python")
+    if launcher:
+        try:
+            result = run_capture(
+                [launcher, "-c", "import sys; print(sys.executable)"],
+                timeout=15,
+            )
+            candidate = result.stdout.strip().splitlines()[-1] if result.returncode == 0 and result.stdout.strip() else ""
+            if candidate and Path(candidate).is_file():
+                return str(Path(candidate).resolve())
+        except (OSError, subprocess.SubprocessError, IndexError):
+            pass
+    return ""
+
+
+def machine_arch(machine: str) -> str | None:
+    text = machine.lower()
+    if "aarch64" in text or "arm64" in text:
+        return "arm64"
+    if "x86_64" in text or "amd64" in text:
+        return "x64"
+    if re.search(r"(^|[^a-z0-9])(i[3-6]86|i386|x86)([^a-z0-9]|$)", text):
+        return "x86"
+    return None
+
+
+def python_architecture(python_exe: str) -> tuple[str, str, str]:
+    code = (
+        "import struct,platform,sys;"
+        "print(str(struct.calcsize('P')*8)+'|'+platform.machine()+'|'+"
+        "str(sys.version_info.major)+'.'+str(sys.version_info.minor)+'.'+str(sys.version_info.micro))"
+    )
+    result = run_capture([python_exe, "-c", code], timeout=20)
+    if result.returncode != 0:
+        raise RuntimeError(clean_process_error(result) or "Не удалось запустить выбранный Python.")
+    fields = result.stdout.strip().split("|")
+    if len(fields) != 3:
+        raise RuntimeError("Не удалось определить разрядность выбранного Python.")
+    bits, machine, version = fields
+    if bits == "32":
+        arch = "x86"
+    elif bits == "64":
+        arch = machine_arch(machine) or "x64"
+    else:
+        raise RuntimeError(f"Неизвестная разрядность Python: {bits}")
+    return arch, machine, version
+
+
+def detect_language(path: Path) -> str | None:
+    name = path.name.lower()
+    suffix = path.suffix.lower()
+    if suffix in PYTHON_EXTENSIONS:
+        return "Python"
+    if suffix in C_EXTENSIONS:
+        return "C" if suffix == ".c" else "C++"
+    if suffix in GO_EXTENSIONS or name == "go.mod":
+        return "Go"
+    if suffix in RUST_EXTENSIONS or name == "cargo.toml":
+        return "Rust"
+    if suffix in CSHARP_EXTENSIONS or suffix == ".csproj":
+        return "C#"
+    if suffix in VB_EXTENSIONS or suffix == ".vbproj":
+        return "Visual Basic"
+    if suffix in FSHARP_EXTENSIONS or suffix == ".fsproj":
+        return "F#"
+    if suffix in ASSEMBLER_EXTENSIONS:
+        return "Assembler"
+    return None
+
+
+def dotnet_target_framework(sdk_listing: str) -> str:
+    """Choose a TFM supported by an installed .NET SDK (8+)."""
+    versions = re.findall(r"(?m)^\s*(\d+)\.\d+\.\d+(?:[-+][^\s]+)?", sdk_listing)
+    majors = [int(value) for value in versions if int(value) >= 8]
+    if not majors:
+        raise RuntimeError("Для сборки .NET нужен установленный .NET SDK версии 8.0 или новее.")
+    return f"net{max(majors)}.0"
+
+
+def generate_dotnet_project(source: Path, project_path: Path, output_name: str, tfm: str, no_console: bool) -> Path:
+    """Create a minimal SDK-style project for a standalone C#, VB or F# source file."""
+    language_by_suffix = {".cs": "C#", ".vb": "Visual Basic", ".fs": "F#"}
+    language = language_by_suffix.get(source.suffix.lower())
+    if not language:
+        raise ValueError(f"Неизвестный .NET исходник: {source.suffix}")
+    source_path = str(source.resolve()).replace("\\", "/")
+    # Escape XML attribute characters; source is kept at its original path and linked into the temporary project.
+    from xml.sax.saxutils import escape
+    source_path = escape(source_path, {"\"": "&quot;", "'": "&apos;"})
+    safe_output_name = escape(output_name)
+    safe_source_name = escape(source.name, {"\"": "&quot;", "'": "&apos;"})
+    project_path.parent.mkdir(parents=True, exist_ok=True)
+    if language == "F#":
+        source_item = f'<Compile Include="{source_path}" />'
+    else:
+        source_item = f'<Compile Include="{source_path}" Link="{safe_source_name}" />'
+    content = f'''<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>{tfm}</TargetFramework>
+    <OutputType>{"WinExe" if no_console else "Exe"}</OutputType>
+    <AssemblyName>{safe_output_name}</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    {source_item}
+  </ItemGroup>
+</Project>
+'''
+    project_path.write_text(content, encoding="utf-8")
+    return project_path
+
+
+def mingw_gcc_candidates(target: str) -> tuple[str, ...]:
+    prefix = MINGW_PREFIX[target]
+    return (f"{prefix}-gcc", "gcc")
+
+
+def default_assembler_for_source(source: Path) -> str:
+    return "GNU GAS" if source.suffix.lower() == ".s" else "NASM"
+
+
+def suggested_output_name(source: Path) -> str:
+    if source.name.lower() in {"go.mod", "cargo.toml"}:
+        return source.parent.name or "Application"
+    return source.stem
+
+
+def sanitize_exe_name(value: str) -> str:
+    """Return a safe Windows file name without its .exe suffix."""
+    value = value.strip()
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value)
+    value = value.rstrip(" .")
+    if value.lower().endswith(".exe"):
+        value = value[:-4].rstrip(" .")
+    if not value or value in {".", ".."}:
+        raise ValueError("Введите допустимое имя EXE.")
+    if value.split(".", 1)[0].upper() in WINDOWS_RESERVED_NAMES:
+        value = f"_{value}"
+    if len(value) > 100:
+        value = value[:100].rstrip(" .")
+    return value
+
+
+
+def convert_image_to_ico(source: Path, destination: Path) -> Path:
+    """Convert a raster image (or existing ICO) into a multi-resolution Windows icon."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise RuntimeError(
+            "Для встроенного конвертатора иконок нужен компонент Pillow. "
+            "Запустите setup.bat, чтобы установить Pillow, или выполните: python -m pip install Pillow."
+        ) from exc
+
+    source = Path(source)
+    destination = Path(destination)
+    if not source.is_file():
+        raise FileNotFoundError(f"Изображение не найдено: {source}")
+    try:
+        with Image.open(source) as image:
+            image.seek(0)
+            image = ImageOps.exif_transpose(image).convert("RGBA")
+            if image.width < 1 or image.height < 1:
+                raise ValueError("У изображения некорректный размер.")
+            # Keep the whole image visible: fit it into a transparent square instead of cropping.
+            side = max(image.width, image.height)
+            if side < 256:
+                scale = 256 / side
+                image = image.resize(
+                    (max(1, round(image.width * scale)), max(1, round(image.height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            elif side > 1024:
+                scale = 1024 / side
+                image = image.resize(
+                    (max(1, round(image.width * scale)), max(1, round(image.height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            side = max(image.width, image.height)
+            canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+            canvas.alpha_composite(image, ((side - image.width) // 2, (side - image.height) // 2))
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            canvas.save(
+                destination,
+                format="ICO",
+                sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+            )
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось преобразовать изображение в ICO: {exc}") from exc
+    if not destination.is_file() or destination.stat().st_size == 0:
+        raise RuntimeError("Конвертатор не создал ICO-файл.")
+    return destination
+
+
+def read_pe_machine(path: Path) -> int | None:
+    """Read the PE machine field; return None for non-PE or malformed files."""
+    try:
+        with Path(path).open("rb") as file:
+            if file.read(2) != b"MZ":
+                return None
+            file.seek(0x3C)
+            offset_bytes = file.read(4)
+            if len(offset_bytes) != 4:
+                return None
+            pe_offset = int.from_bytes(offset_bytes, "little")
+            if pe_offset < 0x40 or pe_offset > 64 * 1024 * 1024:
+                return None
+            file.seek(pe_offset)
+            if file.read(4) != b"PE\0\0":
+                return None
+            machine = file.read(2)
+            return int.from_bytes(machine, "little") if len(machine) == 2 else None
+    except OSError:
+        return None
+
+
+def validate_pe_architecture(path: Path, target: str) -> None:
+    machine = read_pe_machine(path)
+    if machine is None:
+        raise RuntimeError("Результат не является корректным Windows PE-файлом. EXE не будет опубликован.")
+    expected = PE_MACHINE.get(target)
+    if expected is None:
+        raise RuntimeError(f"Неизвестная архитектура: {target}")
+    if machine != expected:
+        actual = {value: key for key, value in PE_MACHINE.items()}.get(machine, f"0x{machine:04X}")
+        raise RuntimeError(
+            f"Архитектура результата не совпадает с выбранной: ожидалась {target}, получена {actual}. "
+            "Проверьте компилятор и целевые настройки проекта."
+        )
+
+
+def windows_manifest(require_admin: bool) -> str:
+    """Create a minimal Windows application manifest."""
+    level = "requireAdministrator" if require_admin else "asInvoker"
+    return f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" name="EasyExeBuilder.GeneratedApp" />
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security><requestedPrivileges>
+      <requestedExecutionLevel level="{level}" uiAccess="false" />
+    </requestedPrivileges></security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application><supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}" /></application>
+  </compatibility>
+</assembly>
+"""
+
+
+def normalize_windows_version(value: str) -> str:
+    """Validate and normalize a Windows numeric version to four components."""
+    value = value.strip()
+    if not re.fullmatch(r"\d+(?:\.\d+){0,3}", value):
+        raise ValueError("Версия должна состоять из 1–4 чисел, например 1.2.0.0.")
+    parts = [int(part) for part in value.split(".")]
+    if any(part > 65535 for part in parts):
+        raise ValueError("Каждая часть версии должна быть от 0 до 65535.")
+    return ".".join(str(part) for part in (parts + [0] * (4 - len(parts))))
+
+
+def clamp_jobs(value: Any, cpu_count: int | None = None) -> int:
+    """Convert a user-entered worker count to a safe CPU-bounded integer."""
+    try:
+        requested = int(value)
+    except (TypeError, ValueError, tk.TclError) as exc:
+        raise ValueError("Число параллельных задач должно быть целым числом.") from exc
+    if requested < 1:
+        raise ValueError("Число параллельных задач должно быть не меньше 1.")
+    maximum = max(1, cpu_count or os.cpu_count() or 1)
+    return min(requested, maximum)
+
+
+def _rc_quote(value: str) -> str:
+    """Escape text for a quoted Windows resource-script string."""
+    value = value.replace("\\", "\\\\").replace('"', '\\"')
+    value = value.replace("\r", " ").replace("\n", " ")
+    return f'"{value}"'
+
+
+def windows_version_info_resource(config: dict[str, Any]) -> str:
+    """Generate VERSIONINFO content for an .rc resource script."""
+    file_version = normalize_windows_version(str(config.get("file_version", "1.0.0.0")))
+    product_version = normalize_windows_version(str(config.get("product_version", file_version)))
+    file_parts = ",".join(file_version.split("."))
+    product_parts = ",".join(product_version.split("."))
+    fields = {
+        "CompanyName": config.get("company_name", ""),
+        "FileDescription": config.get("file_description", ""),
+        "FileVersion": file_version,
+        "InternalName": config.get("product_name", "Application"),
+        "OriginalFilename": config.get("original_filename", "Application.exe"),
+        "ProductName": config.get("product_name", "Application"),
+        "ProductVersion": product_version,
+        "LegalCopyright": config.get("copyright", ""),
+    }
+    rows = "\n".join(f'            VALUE "{key}", {_rc_quote(str(value))}' for key, value in fields.items() if str(value))
+    return (
+        "1 VERSIONINFO\n"
+        f" FILEVERSION {file_parts}\n"
+        f" PRODUCTVERSION {product_parts}\n"
+        " FILEFLAGSMASK 0x3fL\n"
+        " FILEFLAGS 0x0L\n"
+        " FILEOS 0x40004L\n"
+        " FILETYPE 0x1L\n"
+        " FILESUBTYPE 0x0L\n"
+        "BEGIN\n"
+        '    BLOCK "StringFileInfo"\n'
+        "    BEGIN\n"
+        '        BLOCK "040904B0"\n'
+        "        BEGIN\n"
+        f"{rows}\n"
+        "        END\n"
+        "    END\n"
+        '    BLOCK "VarFileInfo"\n'
+        "    BEGIN\n"
+        "        VALUE \"Translation\", 0x409, 1200\n"
+        "    END\n"
+        "END\n"
+    )
+
+
+
+def pyinstaller_version_file(config: dict[str, Any]) -> str:
+    """Generate the Python version-resource script accepted by PyInstaller."""
+    file_version = tuple(int(part) for part in normalize_windows_version(str(config.get("file_version", "1.0.0.0"))).split("."))
+    product_version = tuple(int(part) for part in normalize_windows_version(str(config.get("product_version", "1.0.0.0"))).split("."))
+    fields = {
+        "CompanyName": str(config.get("company_name", "")),
+        "FileDescription": str(config.get("file_description", "Application")),
+        "FileVersion": ".".join(map(str, file_version)),
+        "InternalName": str(config.get("product_name", "Application")),
+        "LegalCopyright": str(config.get("copyright", "")),
+        "OriginalFilename": str(config.get("original_filename", "Application.exe")),
+        "ProductName": str(config.get("product_name", "Application")),
+        "ProductVersion": ".".join(map(str, product_version)),
+    }
+    rows = ",\n            ".join(
+        f"StringStruct({key!r}, {value!r})" for key, value in fields.items()
+    )
+    return (
+        "# UTF-8\n"
+        "VSVersionInfo(\n"
+        "  ffi=FixedFileInfo(\n"
+        f"    filevers={file_version!r}, prodvers={product_version!r},\n"
+        "    mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1,\n"
+        "    subtype=0x0, date=(0, 0)\n"
+        "  ),\n"
+        "  kids=[\n"
+        "    StringFileInfo([\n"
+        "      StringTable('040904B0', [\n"
+        f"            {rows}\n"
+        "      ])\n"
+        "    ]),\n"
+        "    VarFileInfo([VarStruct('Translation', [1033, 1200])])\n"
+        "  ]\n"
+        ")\n"
+    )
+
+
+def pyinstaller_version_supported(version_text: str) -> bool:
+    """Accept current 6.x releases from the project minimum through the 6.x line."""
+    match = re.search(r"(?<!\d)(\d+)\.(\d+)\.(\d+)", version_text)
+    if not match:
+        return False
+    version = tuple(int(part) for part in match.groups())
+    return (6, 22, 3) <= version < (7, 0, 0)
+
+
+def build_pyinstaller_command(
+    python_exe: str,
+    source: Path,
+    output: Path,
+    staging_dir: Path,
+    config: dict[str, Any],
+    version_file: Path | None = None,
+) -> list[str]:
+    """Build a safe argument list for a one-file Windows PyInstaller build."""
+    dist_dir = staging_dir / "pyinstaller_dist"
+    work_dir = staging_dir / "pyinstaller_work"
+    spec_dir = staging_dir / "pyinstaller_spec"
+    command = [
+        python_exe,
+        "-m", "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onefile",
+        "--name", output.stem,
+        "--distpath", str(dist_dir),
+        "--workpath", str(work_dir),
+        "--specpath", str(spec_dir),
+        "--optimize=1" if config.get("optimize", True) else "--optimize=0",
+        "--windowed" if config.get("no_console") else "--console",
+    ]
+    icon = config.get("icon")
+    if icon:
+        command.extend(["--icon", str(icon)])
+    if config.get("require_admin"):
+        command.append("--uac-admin")
+    if version_file is not None:
+        command.extend(["--version-file", str(version_file)])
+    # PyInstaller has no Windows cross-compilation switch. The selected Python
+    # interpreter determines the PE architecture and is validated separately.
+    command.append(str(source))
+    return command
+
+
+def sha256_file(path: Path) -> str:
+    """Calculate SHA-256 without loading the complete executable into memory."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def create_exe_zip(exe_path: Path, zip_path: Path) -> Path:
+    """Create a portable ZIP containing the EXE, publishing it atomically."""
+    exe_path, zip_path = Path(exe_path), Path(zip_path)
+    temporary = zip_path.with_name(f".{zip_path.name}.{os.getpid()}.building")
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+            archive.write(exe_path, arcname=exe_path.name)
+        os.replace(temporary, zip_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return zip_path
+
+
+def write_sha256_file(exe_path: Path) -> Path:
+    """Write a conventional '<hash>  filename' checksum sidecar atomically."""
+    exe_path = Path(exe_path)
+    checksum_path = Path(str(exe_path) + ".sha256")
+    temporary = checksum_path.with_name(f".{checksum_path.name}.{os.getpid()}.building")
+    try:
+        temporary.write_text(f"{sha256_file(exe_path)}  {exe_path.name}\n", encoding="ascii")
+        os.replace(temporary, checksum_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return checksum_path
+
+
+def run_capture(
+    command: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+    )
+
+
+def clean_process_error(result: subprocess.CompletedProcess[str]) -> str:
+    return (result.stderr or result.stdout or "").strip()
+
+
+def find_parent_file(source: Path, filename: str) -> Path | None:
+    for folder in (source.parent, *source.parent.parents):
+        candidate = folder / filename
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+class EasyExeBuilder:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title(f"{APP_NAME} {APP_VERSION}")
+        self.root.geometry("850x700")
+        self.root.minsize(740, 580)
+        self.root.configure(bg="#f3f5f9")
+
+        self.events: queue.Queue[tuple[Any, ...]] = queue.Queue()
+        self.is_building = False
+        self.cancel_event = threading.Event()
+        self.process_lock = threading.Lock()
+        self.active_process: subprocess.Popen[str] | None = None
+        self.last_output: Path | None = None
+
+        self.source_var = tk.StringVar()
+        self.language_var = tk.StringVar(value="Файл не выбран")
+        self.target_var = tk.StringVar(value="Windows x64 · 64-bit")
+        self.python_var = tk.StringVar(value=default_python_executable())
+        self.compiler_var = tk.StringVar()
+        self.assembler_var = tk.StringVar(value="NASM")
+        self.compiler_label_var = tk.StringVar(value="Компилятор")
+        self.output_dir_var = tk.StringVar()
+        self.output_name_var = tk.StringVar()
+        self.output_preview_var = tk.StringVar(value="Итоговое имя: —")
+        self.extra_args_var = tk.StringVar()
+        self.no_console_var = tk.BooleanVar(value=False)
+        self.require_admin_var = tk.BooleanVar(value=False)
+        self.use_icon_var = tk.BooleanVar(value=False)
+        self.icon_var = tk.StringVar()
+        self.optimize_var = tk.BooleanVar(value=True)
+        self.validate_arch_var = tk.BooleanVar(value=True)
+        self.clear_log_before_build_var = tk.BooleanVar(value=True)
+        self.open_folder_after_build_var = tk.BooleanVar(value=False)
+        self.append_arch_var = tk.BooleanVar(value=False)
+        self.zip_output_var = tk.BooleanVar(value=False)
+        self.checksum_var = tk.BooleanVar(value=False)
+        self.save_log_var = tk.BooleanVar(value=False)
+        self.keep_build_files_var = tk.BooleanVar(value=False)
+        self.version_info_var = tk.BooleanVar(value=False)
+        self.jobs_var = tk.IntVar(value=max(1, min(4, os.cpu_count() or 2)))
+        self.file_version_var = tk.StringVar(value="1.0.0.0")
+        self.product_version_var = tk.StringVar(value="1.0.0.0")
+        self.product_name_var = tk.StringVar()
+        self.company_name_var = tk.StringVar()
+        self.file_description_var = tk.StringVar()
+        self.copyright_var = tk.StringVar()
+        self.preset_var = tk.StringVar(value="Пользовательские настройки")
+        self.advanced_open = False
+        self.current_output_path: Path | None = None
+        self.icon_status_var = tk.StringVar(value="Иконка не выбрана")
+        self.status_var = tk.StringVar(value="Выберите исходный файл")
+        self.progress_var = tk.DoubleVar(value=0)
+
+        self._setup_style()
+        self._build_ui()
+        self._load_settings()
+        self.root.after(100, self._poll_events)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _setup_style(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TFrame", background="#f3f5f9")
+        style.configure("Card.TFrame", background="#ffffff")
+        style.configure("TLabel", background="#f3f5f9", foreground="#1f2937", font=("Segoe UI", 9))
+        style.configure("Card.TLabel", background="#ffffff", foreground="#1f2937", font=("Segoe UI", 9))
+        style.configure("Muted.TLabel", background="#ffffff", foreground="#687386", font=("Segoe UI", 8))
+        style.configure("Header.TLabel", background="#f3f5f9", foreground="#111827", font=("Segoe UI", 16, "bold"))
+        style.configure("Subheader.TLabel", background="#f3f5f9", foreground="#667085", font=("Segoe UI", 9))
+        style.configure("Section.TLabelframe", background="#ffffff", bordercolor="#e3e8f0", relief="solid")
+        style.configure("Section.TLabelframe.Label", background="#ffffff", foreground="#344054", font=("Segoe UI", 9, "bold"))
+        style.configure("TEntry", padding=4)
+        style.configure("TCombobox", padding=3)
+        style.configure("TButton", padding=(7, 4), font=("Segoe UI", 8))
+        style.configure("Primary.TButton", padding=(12, 7), font=("Segoe UI", 9, "bold"), background="#2457d6", foreground="#ffffff")
+        style.map("Primary.TButton", background=[("active", "#1c46b2"), ("disabled", "#aab8d8")], foreground=[("disabled", "#f3f4f6")])
+        style.configure("TCheckbutton", background="#ffffff", foreground="#344054")
+        style.configure("Horizontal.TProgressbar", troughcolor="#e8edf5", background="#2457d6", bordercolor="#e8edf5", lightcolor="#2457d6", darkcolor="#2457d6")
+
+    def _card(self, parent: ttk.Frame, title: str, padding: int = 9) -> ttk.LabelFrame:
+        return ttk.LabelFrame(parent, text=title, style="Section.TLabelframe", padding=padding)
+
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self.root)
+        outer.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer, bg="#f3f5f9", highlightthickness=0, borderwidth=0)
+        form_scroll = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=form_scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        form_scroll.pack(side="right", fill="y")
+
+        main = ttk.Frame(canvas, padding=(12, 9, 12, 10))
+        self._main_canvas = canvas
+        self._main_window = canvas.create_window((0, 0), window=main, anchor="nw")
+        main.bind("<Configure>", self._sync_scroll_region)
+        canvas.bind("<Configure>", self._fit_scroll_content)
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
+        self.root.bind_all("<Button-4>", self._on_mousewheel, add="+")
+        self.root.bind_all("<Button-5>", self._on_mousewheel, add="+")
+
+        header = ttk.Frame(main)
+        header.pack(fill="x", pady=(0, 7))
+        ttk.Label(header, text="Easy EXE Builder", style="Header.TLabel").pack(side="left")
+        ttk.Label(header, text=f"v{APP_VERSION} · Windows EXE", style="Subheader.TLabel").pack(side="right", anchor="s")
+
+        source_card = self._card(main, "1  ·  ЧТО СОБИРАЕМ", padding=8)
+        source_card.pack(fill="x", pady=(0, 6))
+        source_row = ttk.Frame(source_card, style="Card.TFrame")
+        source_row.pack(fill="x")
+        ttk.Entry(source_row, textvariable=self.source_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(source_row, text="Выбрать файл…", command=self.choose_source).pack(side="left", padx=(6, 0))
+        info_row = ttk.Frame(source_card, style="Card.TFrame")
+        info_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(info_row, text="Обнаружено:", style="Muted.TLabel").pack(side="left")
+        ttk.Label(info_row, textvariable=self.language_var, style="Card.TLabel").pack(side="left", padx=(5, 14))
+        ttk.Label(info_row, text="Python · C/C++ · Go · Rust · .NET · ASM", style="Muted.TLabel").pack(side="left")
+
+        build_card = self._card(main, "2  ·  СБОРКА", padding=8)
+        build_card.pack(fill="x", pady=(0, 6))
+        target_row = ttk.Frame(build_card, style="Card.TFrame")
+        target_row.pack(fill="x", pady=1)
+        ttk.Label(target_row, text="Архитектура", style="Card.TLabel", width=15).pack(side="left")
+        self.target_combo = ttk.Combobox(target_row, textvariable=self.target_var, values=list(TARGETS.keys()), state="readonly", width=22)
+        self.target_combo.pack(side="left")
+        ttk.Label(target_row, text="x86 · x64 · ARM64", style="Muted.TLabel").pack(side="left", padx=(8, 0))
+
+        self.python_frame = ttk.Frame(build_card, style="Card.TFrame")
+        ttk.Label(self.python_frame, text="Python", style="Card.TLabel", width=15).pack(side="left")
+        ttk.Entry(self.python_frame, textvariable=self.python_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(self.python_frame, text="Обзор…", command=self.choose_python).pack(side="left", padx=(5, 0))
+        self.python_prepare_button = ttk.Button(self.python_frame, text="PyInstaller", command=self.prepare_python)
+        self.python_prepare_button.pack(side="left", padx=(5, 0))
+
+        self.compiler_frame = ttk.Frame(build_card, style="Card.TFrame")
+        ttk.Label(self.compiler_frame, textvariable=self.compiler_label_var, style="Card.TLabel", width=19).pack(side="left")
+        ttk.Entry(self.compiler_frame, textvariable=self.compiler_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(self.compiler_frame, text="Обзор…", command=self.choose_compiler).pack(side="left", padx=(5, 0))
+
+        self.assembler_frame = ttk.Frame(build_card, style="Card.TFrame")
+        ttk.Label(self.assembler_frame, text="Ассемблер", style="Card.TLabel", width=19).pack(side="left")
+        self.assembler_combo = ttk.Combobox(
+            self.assembler_frame, textvariable=self.assembler_var,
+            values=["NASM", "GNU GAS", "MASM"], state="readonly", width=17,
+        )
+        self.assembler_combo.pack(side="left")
+        ttk.Label(self.assembler_frame, text="NASM: x86/x64 · GAS: all · MASM: x86/x64", style="Muted.TLabel").pack(side="left", padx=(8, 0))
+
+        self.extra_frame = ttk.Frame(build_card, style="Card.TFrame")
+        ttk.Label(self.extra_frame, text="Флаги C/C++", style="Card.TLabel", width=15).pack(side="left")
+        ttk.Entry(self.extra_frame, textvariable=self.extra_args_var).pack(side="left", fill="x", expand=True)
+        ttk.Label(build_card, text="Выбирай компилятор только если он отличается от найденного автоматически.", style="Muted.TLabel").pack(anchor="w", pady=(4, 0))
+
+        output_card = self._card(main, "3  ·  РЕЗУЛЬТАТ", padding=8)
+        output_card.pack(fill="x", pady=(0, 6))
+        folder_row = ttk.Frame(output_card, style="Card.TFrame")
+        folder_row.pack(fill="x", pady=1)
+        ttk.Label(folder_row, text="Папка", style="Card.TLabel", width=15).pack(side="left")
+        ttk.Entry(folder_row, textvariable=self.output_dir_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(folder_row, text="Обзор…", command=self.choose_output_dir).pack(side="left", padx=(5, 0))
+        name_row = ttk.Frame(output_card, style="Card.TFrame")
+        name_row.pack(fill="x", pady=1)
+        ttk.Label(name_row, text="Имя EXE", style="Card.TLabel", width=15).pack(side="left")
+        ttk.Entry(name_row, textvariable=self.output_name_var).pack(side="left", fill="x", expand=True)
+        ttk.Label(name_row, text=".exe", style="Card.TLabel").pack(side="left", padx=(5, 0))
+        ttk.Label(output_card, textvariable=self.output_preview_var, style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
+
+        options_card = self._card(main, "4  ·  БЫСТРЫЕ НАСТРОЙКИ", padding=8)
+        options_card.pack(fill="x", pady=(0, 6))
+        preset_row = ttk.Frame(options_card, style="Card.TFrame")
+        preset_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(preset_row, text="Профиль", style="Card.TLabel", width=15).pack(side="left")
+        preset_combo = ttk.Combobox(
+            preset_row, textvariable=self.preset_var, state="readonly", width=30,
+            values=["Пользовательские настройки", "Обычная программа", "GUI без консоли", "GUI + администратор", "Быстрая сборка", "Отладка"],
+        )
+        preset_combo.pack(side="left")
+        preset_combo.bind("<<ComboboxSelected>>", self.apply_preset)
+
+        checks = ttk.Frame(options_card, style="Card.TFrame")
+        checks.pack(fill="x")
+        self.no_console_check = ttk.Checkbutton(checks, text="Без консоли (GUI)", variable=self.no_console_var, command=self._mark_custom_preset)
+        self.no_console_check.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=1)
+        ttk.Checkbutton(checks, text="Запрашивать права администратора", variable=self.require_admin_var, command=self._mark_custom_preset).grid(row=0, column=1, sticky="w", pady=1)
+        ttk.Checkbutton(checks, text="Оптимизация размера", variable=self.optimize_var, command=self._mark_custom_preset).grid(row=1, column=0, sticky="w", padx=(0, 12), pady=1)
+        ttk.Checkbutton(checks, text="Проверять архитектуру EXE", variable=self.validate_arch_var, command=self._mark_custom_preset).grid(row=1, column=1, sticky="w", pady=1)
+
+        icon_row = ttk.Frame(options_card, style="Card.TFrame")
+        icon_row.pack(fill="x", pady=(5, 0))
+        ttk.Checkbutton(icon_row, text="Иконка", variable=self.use_icon_var).pack(side="left")
+        ttk.Entry(icon_row, textvariable=self.icon_var, state="readonly").pack(side="left", fill="x", expand=True, padx=(8, 6))
+        ttk.Button(icon_row, text="Выбрать / конвертировать…", command=self.choose_icon).pack(side="left")
+        ttk.Button(icon_row, text="Сброс", command=self.clear_icon).pack(side="left", padx=(5, 0))
+        ttk.Label(options_card, textvariable=self.icon_status_var, style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
+
+        self.advanced_toggle = ttk.Button(options_card, text="Дополнительные настройки  ▸", command=self.toggle_advanced)
+        self.advanced_toggle.pack(anchor="w", pady=(5, 0))
+        self.advanced_body = ttk.Frame(options_card, style="Card.TFrame")
+        # Advanced options are intentionally collapsed by default to keep everyday use uncluttered.
+        self._build_advanced_options(self.advanced_body)
+
+        action_row = ttk.Frame(main)
+        action_row.pack(fill="x", pady=(0, 5))
+        self.build_button = ttk.Button(action_row, text="СОБРАТЬ EXE", style="Primary.TButton", command=self.start_build)
+        self.build_button.pack(side="left")
+        self.cancel_button = ttk.Button(action_row, text="Отменить", command=self.cancel_build, state="disabled")
+        self.cancel_button.pack(side="left", padx=(5, 0))
+        self.copy_button = ttk.Button(action_row, text="Скопировать EXE…", command=self.copy_output, state="disabled")
+        self.copy_button.pack(side="left", padx=(12, 0))
+        self.open_button = ttk.Button(action_row, text="Папка", command=self.open_output_folder, state="disabled")
+        self.open_button.pack(side="left", padx=(5, 0))
+        self.copy_path_button = ttk.Button(action_row, text="Путь", command=self.copy_output_path, state="disabled")
+        self.copy_path_button.pack(side="left", padx=(5, 0))
+
+        status_row = ttk.Frame(main)
+        status_row.pack(fill="x", pady=(0, 5))
+        ttk.Label(status_row, textvariable=self.status_var, style="Subheader.TLabel").pack(side="left")
+        self.progress = ttk.Progressbar(status_row, mode="indeterminate", variable=self.progress_var, length=155)
+        self.progress.pack(side="right")
+
+        log_card = self._card(main, "ЖУРНАЛ", padding=7)
+        log_card.pack(fill="both", expand=True)
+        log_toolbar = ttk.Frame(log_card, style="Card.TFrame")
+        log_toolbar.pack(fill="x", pady=(0, 3))
+        ttk.Label(log_toolbar, text="Подробности сборки и ошибки", style="Muted.TLabel").pack(side="left")
+        ttk.Button(log_toolbar, text="Очистить", width=10, command=self.clear_log).pack(side="right")
+        log_frame = ttk.Frame(log_card, style="Card.TFrame")
+        log_frame.pack(fill="both", expand=True)
+        self.log_text = tk.Text(
+            log_frame, height=6, wrap="word", state="disabled", font=("Consolas", 8),
+            bg="#101827", fg="#e5edf8", insertbackground="#ffffff", relief="flat", padx=7, pady=5,
+        )
+        log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        log_scroll.pack(side="right", fill="y")
+        self.log_text.tag_configure("error", foreground="#ff9b9b")
+        self.log_text.tag_configure("success", foreground="#8ee6ae")
+
+        self.source_var.trace_add("write", self._source_changed)
+        self.assembler_var.trace_add("write", self._assembler_changed)
+        self.output_name_var.trace_add("write", self._update_output_preview)
+        self.target_var.trace_add("write", self._update_output_preview)
+        self.target_var.trace_add("write", self._target_changed)
+        self.append_arch_var.trace_add("write", self._update_output_preview)
+        self._update_tool_rows()
+        self._update_output_preview()
+
+    def _build_advanced_options(self, parent: ttk.Frame) -> None:
+        checks = ttk.Frame(parent, style="Card.TFrame")
+        checks.pack(fill="x", pady=(6, 2))
+        options = [
+            ("Добавить архитектуру к имени файла", self.append_arch_var),
+            ("Сделать ZIP с EXE", self.zip_output_var),
+            ("Создать SHA-256 контрольную сумму", self.checksum_var),
+            ("Сохранить журнал рядом с EXE", self.save_log_var),
+            ("Сохранить временные файлы сборки", self.keep_build_files_var),
+            ("Очистить журнал перед сборкой", self.clear_log_before_build_var),
+            ("Открыть папку после сборки", self.open_folder_after_build_var),
+            ("Встроить сведения о версии и издателе", self.version_info_var),
+        ]
+        for index, (label, variable) in enumerate(options):
+            ttk.Checkbutton(checks, text=label, variable=variable).grid(
+                row=index // 2, column=index % 2, sticky="w", padx=(0, 12), pady=1
+            )
+        for col in range(2):
+            checks.columnconfigure(col, weight=1)
+
+        jobs_row = ttk.Frame(parent, style="Card.TFrame")
+        jobs_row.pack(fill="x", pady=(5, 2))
+        ttk.Label(jobs_row, text="Параллельные задачи", style="Card.TLabel", width=20).pack(side="left")
+        ttk.Spinbox(jobs_row, from_=1, to=max(1, os.cpu_count() or 1), textvariable=self.jobs_var, width=5).pack(side="left")
+        ttk.Label(jobs_row, text="для Go / Cargo / .NET; Python и C/C++ используют свой режим", style="Muted.TLabel").pack(side="left", padx=(7, 0))
+
+        meta = ttk.LabelFrame(parent, text="Сведения о файле Windows", style="Section.TLabelframe", padding=7)
+        meta.pack(fill="x", pady=(6, 1))
+        meta_row1 = ttk.Frame(meta, style="Card.TFrame")
+        meta_row1.pack(fill="x", pady=1)
+        ttk.Label(meta_row1, text="Название", style="Card.TLabel", width=13).pack(side="left")
+        ttk.Entry(meta_row1, textvariable=self.product_name_var).pack(side="left", fill="x", expand=True)
+        ttk.Label(meta_row1, text="Издатель", style="Card.TLabel", width=10).pack(side="left", padx=(8, 0))
+        ttk.Entry(meta_row1, textvariable=self.company_name_var).pack(side="left", fill="x", expand=True)
+        meta_row2 = ttk.Frame(meta, style="Card.TFrame")
+        meta_row2.pack(fill="x", pady=1)
+        ttk.Label(meta_row2, text="Описание", style="Card.TLabel", width=13).pack(side="left")
+        ttk.Entry(meta_row2, textvariable=self.file_description_var).pack(side="left", fill="x", expand=True)
+        meta_row3 = ttk.Frame(meta, style="Card.TFrame")
+        meta_row3.pack(fill="x", pady=1)
+        ttk.Label(meta_row3, text="Версия файла", style="Card.TLabel", width=13).pack(side="left")
+        ttk.Entry(meta_row3, textvariable=self.file_version_var, width=14).pack(side="left")
+        ttk.Label(meta_row3, text="Версия продукта", style="Card.TLabel", width=15).pack(side="left", padx=(8, 0))
+        ttk.Entry(meta_row3, textvariable=self.product_version_var, width=14).pack(side="left")
+        meta_row4 = ttk.Frame(meta, style="Card.TFrame")
+        meta_row4.pack(fill="x", pady=1)
+        ttk.Label(meta_row4, text="Авторские права", style="Card.TLabel", width=13).pack(side="left")
+        ttk.Entry(meta_row4, textvariable=self.copyright_var).pack(side="left", fill="x", expand=True)
+        ttk.Label(meta, text="Метаданные отображаются в свойствах EXE → Подробно.", style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
+
+        tool_row = ttk.Frame(parent, style="Card.TFrame")
+        tool_row.pack(fill="x", pady=(6, 0))
+        self.check_tools_button = ttk.Button(tool_row, text="Проверить установленные компиляторы", command=self.check_tools)
+        self.check_tools_button.pack(side="left")
+        ttk.Label(tool_row, text="Покажет, какие языки и цели доступны на этом компьютере.", style="Muted.TLabel").pack(side="left", padx=(8, 0))
+
+    def toggle_advanced(self) -> None:
+        if self.advanced_open:
+            self.advanced_body.pack_forget()
+            self.advanced_toggle.configure(text="Дополнительные настройки  ▸")
+        else:
+            self.advanced_body.pack(fill="x", pady=(1, 0))
+            self.advanced_toggle.configure(text="Дополнительные настройки  ▾")
+        self.advanced_open = not self.advanced_open
+
+    def apply_preset(self, _event: tk.Event | None = None) -> None:
+        profile = self.preset_var.get()
+        presets = {
+            "Пользовательские настройки": None,
+            "Обычная программа": (False, False, True, True),
+            "GUI без консоли": (True, False, True, True),
+            "GUI + администратор": (True, True, True, True),
+            "Быстрая сборка": (False, False, False, True),
+            "Отладка": (False, False, False, True),
+        }
+        values = presets.get(profile)
+        if values:
+            self.no_console_var.set(values[0])
+            self.require_admin_var.set(values[1])
+            self.optimize_var.set(values[2])
+            self.validate_arch_var.set(values[3])
+        if profile == "Отладка":
+            self.keep_build_files_var.set(True)
+            self.clear_log_before_build_var.set(False)
+        elif profile != "Пользовательские настройки":
+            self.keep_build_files_var.set(False)
+            self.clear_log_before_build_var.set(True)
+        self._save_settings()
+
+    def _mark_custom_preset(self) -> None:
+        self.preset_var.set("Пользовательские настройки")
+
+    def _update_output_preview(self, *_: object) -> None:
+        raw_name = self.output_name_var.get().strip() or "Application"
+        try:
+            name = sanitize_exe_name(raw_name)
+            if self.append_arch_var.get():
+                name = sanitize_exe_name(f"{name}_{TARGETS.get(self.target_var.get(), 'x64')}")
+            self.output_preview_var.set(f"Итоговое имя: {name}.exe")
+        except ValueError:
+            self.output_preview_var.set("Итоговое имя: проверьте название файла")
+
+    def _sync_scroll_region(self, _event: tk.Event | None = None) -> None:
+        """Keep the scrollable region sized to the complete form."""
+        canvas = getattr(self, "_main_canvas", None)
+        if canvas is not None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+    def _fit_scroll_content(self, event: tk.Event) -> None:
+        """Keep the form at the viewport width to avoid horizontal scrolling."""
+        canvas = getattr(self, "_main_canvas", None)
+        window_id = getattr(self, "_main_window", None)
+        if canvas is not None and window_id is not None:
+            canvas.itemconfigure(window_id, width=max(1, event.width))
+
+    def _on_mousewheel(self, event: tk.Event) -> str | None:
+        """Scroll the form with the wheel, but leave the log's own scrolling intact."""
+        canvas = getattr(self, "_main_canvas", None)
+        if canvas is None:
+            return None
+        try:
+            widget = self.root.winfo_containing(event.x_root, event.y_root)
+        except tk.TclError:
+            return None
+        inside_log = False
+        inside_canvas = False
+        while widget is not None:
+            if widget is getattr(self, "log_text", None):
+                inside_log = True
+                break
+            if widget is canvas:
+                inside_canvas = True
+                break
+            widget = getattr(widget, "master", None)
+        if inside_log or not inside_canvas:
+            return None
+        number = getattr(event, "num", None)
+        if number == 4:
+            units = -3
+        elif number == 5:
+            units = 3
+        else:
+            delta = getattr(event, "delta", 0)
+            units = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+        canvas.yview_scroll(units, "units")
+        return "break"
+
+    def _config_path(self) -> Path:
+        base = os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME")
+        if base:
+            folder = Path(base) / "EasyExeBuilder"
+        else:
+            folder = Path.home() / ".easy_exe_builder"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / "settings.json"
+
+    def _load_settings(self) -> None:
+        try:
+            data = json.loads(self._config_path().read_text(encoding="utf-8"))
+            if data.get("target") in TARGETS:
+                self.target_var.set(data["target"])
+            if data.get("python"):
+                self.python_var.set(data["python"])
+            if data.get("compiler"):
+                self.compiler_var.set(data["compiler"])
+            if data.get("assembler") in {"NASM", "GNU GAS", "MASM"}:
+                self.assembler_var.set(data["assembler"])
+            if data.get("output_dir"):
+                self.output_dir_var.set(data["output_dir"])
+            if isinstance(data.get("output_name"), str):
+                self.output_name_var.set(data["output_name"])
+            if isinstance(data.get("extra_args"), str):
+                self.extra_args_var.set(data["extra_args"])
+            if data.get("preset") in {
+                "Пользовательские настройки", "Обычная программа", "GUI без консоли",
+                "GUI + администратор", "Быстрая сборка", "Отладка",
+            }:
+                self.preset_var.set(data["preset"])
+            bool_settings = (
+                ("no_console", self.no_console_var), ("require_admin", self.require_admin_var),
+                ("use_icon", self.use_icon_var), ("optimize", self.optimize_var),
+                ("validate_arch", self.validate_arch_var),
+                ("clear_log_before_build", self.clear_log_before_build_var),
+                ("open_folder_after_build", self.open_folder_after_build_var),
+                ("append_arch", self.append_arch_var), ("zip_output", self.zip_output_var),
+                ("checksum", self.checksum_var), ("save_log", self.save_log_var),
+                ("keep_build_files", self.keep_build_files_var), ("version_info", self.version_info_var),
+            )
+            for key, variable in bool_settings:
+                if key in data:
+                    variable.set(bool(data[key]))
+            for key, variable in (
+                ("file_version", self.file_version_var), ("product_version", self.product_version_var),
+                ("product_name", self.product_name_var), ("company_name", self.company_name_var),
+                ("file_description", self.file_description_var), ("copyright", self.copyright_var),
+            ):
+                if key in data and isinstance(data[key], str):
+                    variable.set(data[key])
+            try:
+                self.jobs_var.set(max(1, min(int(data.get("jobs", self.jobs_var.get())), os.cpu_count() or 1)))
+            except (TypeError, ValueError, tk.TclError):
+                pass
+            if data.get("icon") and Path(data["icon"]).is_file():
+                self.icon_var.set(data["icon"])
+                self.icon_status_var.set(f"Готовая иконка: {Path(data['icon']).name}")
+            if data.get("source") and Path(data["source"]).is_file():
+                self.source_var.set(data["source"])
+            # Source detection supplies a sensible assembler default; restore the user's explicit choice afterwards.
+            if data.get("assembler") in {"NASM", "GNU GAS", "MASM"}:
+                self.assembler_var.set(data["assembler"])
+            if data.get("last_output") and Path(data["last_output"]).is_file():
+                self.last_output = Path(data["last_output"])
+                self.copy_button.configure(state="normal")
+                self.open_button.configure(state="normal")
+                self.copy_path_button.configure(state="normal")
+            if data.get("advanced_open") and not self.advanced_open:
+                self.toggle_advanced()
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+
+    def _save_settings(self) -> None:
+        try:
+            saved_jobs = clamp_jobs(self.jobs_var.get())
+        except ValueError:
+            saved_jobs = max(1, min(4, os.cpu_count() or 2))
+            self.jobs_var.set(saved_jobs)
+        data = {
+            "target": self.target_var.get(), "python": self.python_var.get(),
+            "compiler": self.compiler_var.get(), "assembler": self.assembler_var.get(), "output_dir": self.output_dir_var.get(),
+            "output_name": self.output_name_var.get(), "extra_args": self.extra_args_var.get(),
+            "source": self.source_var.get(), "preset": self.preset_var.get(),
+            "no_console": self.no_console_var.get(), "require_admin": self.require_admin_var.get(),
+            "use_icon": self.use_icon_var.get(), "icon": self.icon_var.get(),
+            "optimize": self.optimize_var.get(), "validate_arch": self.validate_arch_var.get(),
+            "clear_log_before_build": self.clear_log_before_build_var.get(),
+            "open_folder_after_build": self.open_folder_after_build_var.get(),
+            "append_arch": self.append_arch_var.get(), "zip_output": self.zip_output_var.get(),
+            "checksum": self.checksum_var.get(), "save_log": self.save_log_var.get(),
+            "keep_build_files": self.keep_build_files_var.get(), "version_info": self.version_info_var.get(),
+            "jobs": saved_jobs, "file_version": self.file_version_var.get(),
+            "product_version": self.product_version_var.get(), "product_name": self.product_name_var.get(),
+            "company_name": self.company_name_var.get(), "file_description": self.file_description_var.get(),
+            "copyright": self.copyright_var.get(), "advanced_open": self.advanced_open,
+            "last_output": str(self.last_output) if self.last_output and self.last_output.is_file() else "",
+        }
+        try:
+            self._config_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _queue_log(self, message: str, tag: str | None = None) -> None:
+        self.events.put(("log", message, tag))
+
+    def _append_log(self, message: str, tag: str | None = None) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", message.rstrip() + "\n", tag or "")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _poll_events(self) -> None:
+        try:
+            while True:
+                event = self.events.get_nowait()
+                if event[0] == "log":
+                    self._append_log(event[1], event[2])
+                elif event[0] == "prepared":
+                    self.is_building = False
+                    self.build_button.configure(state="normal")
+                    self.cancel_button.configure(state="disabled")
+                    self.python_prepare_button.configure(state="normal")
+                    if hasattr(self, "check_tools_button"):
+                        self.check_tools_button.configure(state="normal")
+                    self.progress.stop()
+                    self.status_var.set("PyInstaller установлен")
+                    self._append_log("PyInstaller установлен для выбранного интерпретатора. Теперь можно собирать .py в .exe.", "success")
+                    messagebox.showinfo("Готово", "PyInstaller установлен. Теперь можно собирать .py в .exe.")
+                elif event[0] == "tools_checked":
+                    self.is_building = False
+                    self.build_button.configure(state="normal")
+                    self.cancel_button.configure(state="disabled")
+                    self.python_prepare_button.configure(state="normal")
+                    self.check_tools_button.configure(state="normal")
+                    self.progress.stop()
+                    lines = event[1]
+                    for line in lines:
+                        self._append_log(line, "success" if line.startswith("✓") else "error" if line.startswith("✗") else None)
+                    available = sum(line.startswith("✓") for line in lines)
+                    checked = sum(line[:1] in {"✓", "✗", "!"} for line in lines)
+                    self.status_var.set(f"Проверка завершена: найдено {available} из {checked} инструментов · см. журнал")
+                elif event[0] == "finished":
+                    _, success, output_path, cancelled, error_text = event
+                    self.is_building = False
+                    self.build_button.configure(state="normal")
+                    self.cancel_button.configure(state="disabled")
+                    self.python_prepare_button.configure(state="normal")
+                    if hasattr(self, "check_tools_button"):
+                        self.check_tools_button.configure(state="normal")
+                    self.progress.stop()
+                    if success and output_path:
+                        self.last_output = Path(output_path)
+                        self.copy_button.configure(state="normal")
+                        self.open_button.configure(state="normal")
+                        self.copy_path_button.configure(state="normal")
+                        self.status_var.set(f"Готово: {self.last_output.name}")
+                        self._append_log(f"\nГОТОВО: {self.last_output}", "success")
+                        messagebox.showinfo("Сборка завершена", f"Готовый файл создан:\n{self.last_output}\n\nЕго можно скопировать кнопкой «Скопировать EXE…».")
+                        if self.open_folder_after_build_var.get():
+                            self.open_output_folder()
+                    elif cancelled:
+                        self.status_var.set("Сборка отменена")
+                        self._append_log("Сборка отменена пользователем.", "error")
+                    else:
+                        if self.last_output and self.last_output.is_file():
+                            self.copy_button.configure(state="normal")
+                            self.open_button.configure(state="normal")
+                            self.copy_path_button.configure(state="normal")
+                        self.status_var.set("Не удалось собрать EXE — смотрите журнал")
+                        if error_text:
+                            self._append_log(f"ОШИБКА: {error_text}", "error")
+                            messagebox.showerror("Ошибка сборки", error_text[:2500])
+                    if self.save_log_var.get():
+                        self._save_log_snapshot(output_path=Path(output_path) if output_path else self.current_output_path)
+                    self._save_settings()
+        except queue.Empty:
+            pass
+        if self.root.winfo_exists():
+            self.root.after(100, self._poll_events)
+
+    def _source_changed(self, *_: object) -> None:
+        text = self.source_var.get().strip().strip('"')
+        if not text:
+            self.language_var.set("Файл не выбран")
+            self._update_tool_rows()
+            return
+        source = Path(text).expanduser()
+        if source.exists() and source.is_file():
+            language = detect_language(source)
+            self.language_var.set(language or "Формат не поддерживается")
+            if not self.output_name_var.get().strip():
+                self.output_name_var.set(suggested_output_name(source))
+            if not self.output_dir_var.get().strip():
+                self.output_dir_var.set(str(source.parent / "dist"))
+            if language == "C" and not self.compiler_var.get().strip():
+                self.compiler_var.set("gcc")
+            elif language == "C++" and not self.compiler_var.get().strip():
+                self.compiler_var.set("g++")
+            elif language == "Assembler":
+                self.assembler_var.set(default_assembler_for_source(source))
+                if self.compiler_var.get().strip().lower() in {"gcc", "g++"}:
+                    self.compiler_var.set("")
+        else:
+            self.language_var.set("Файл не найден")
+        self._update_tool_rows()
+
+    def _assembler_changed(self, *_: object) -> None:
+        flavor = self.assembler_var.get()
+        target = TARGETS.get(self.target_var.get(), "x64")
+        if target == "arm64" and flavor in {"NASM", "MASM"}:
+            self.assembler_var.set("GNU GAS")
+            self.status_var.set("Для ARM64 автоматически выбран GNU GAS.")
+            return
+        current = Path(self.compiler_var.get().strip().strip('"')).name.lower()
+        if flavor == "MASM":
+            self.compiler_label_var.set("Компоновщик cl.exe")
+            if current and current not in {"cl", "cl.exe"}:
+                self.compiler_var.set("")
+        else:
+            self.compiler_label_var.set("Компоновщик GCC")
+            if current in {"cl", "cl.exe", "link", "link.exe"}:
+                self.compiler_var.set("")
+
+    def _target_changed(self, *_: object) -> None:
+        source_text = self.source_var.get().strip().strip('"')
+        source = Path(source_text).expanduser() if source_text else None
+        if source is not None and source.is_file() and detect_language(source) == "Assembler":
+            self._assembler_changed()
+
+    def _update_tool_rows(self) -> None:
+        path = Path(self.source_var.get().strip().strip('"')).expanduser()
+        language = detect_language(path) if path.is_file() else None
+        for frame in (self.python_frame, self.compiler_frame, self.extra_frame, self.assembler_frame):
+            frame.pack_forget()
+        if language == "Python":
+            self.python_frame.pack(fill="x", pady=(5, 1))
+        elif language in {"C", "C++"}:
+            self.compiler_label_var.set("Компилятор")
+            self.compiler_frame.pack(fill="x", pady=(5, 1))
+            self.extra_frame.pack(fill="x", pady=(6, 2))
+        elif language == "Assembler":
+            self._assembler_changed()
+            self.assembler_frame.pack(fill="x", pady=(5, 1))
+            self.compiler_frame.pack(fill="x", pady=(5, 1))
+        else:
+            self.compiler_label_var.set("Компилятор")
+
+    def choose_source(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Выберите исходный файл или файл проекта",
+            filetypes=[
+                ("Поддерживаемые файлы", "*.py *.pyw *.c *.cpp *.cc *.cxx *.c++ *.go go.mod *.rs Cargo.toml *.cs *.csproj *.vb *.vbproj *.fs *.fsproj *.asm *.ASM *.s *.S"),
+                ("Python", "*.py *.pyw"),
+                ("C / C++", "*.c *.cpp *.cc *.cxx *.c++"),
+                ("Go", "*.go go.mod"),
+                ("Rust", "*.rs Cargo.toml"),
+                ("C# / .NET", "*.cs *.csproj *.vb *.vbproj *.fs *.fsproj"),
+                ("Assembler", "*.asm *.ASM *.s *.S"),
+                ("Все файлы", "*.*"),
+            ],
+        )
+        if path:
+            source = Path(path)
+            self.source_var.set(str(source))
+            self.output_name_var.set(suggested_output_name(source))
+            self.output_dir_var.set(str(source.parent / "dist"))
+            self._save_settings()
+
+    def choose_python(self) -> None:
+        path = filedialog.askopenfilename(title="Выберите python.exe", filetypes=[("Python", "python.exe"), ("Все файлы", "*.*")])
+        if path:
+            self.python_var.set(path)
+
+    def choose_compiler(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Выберите компилятор или компоновщик",
+            filetypes=[("Компиляторы", "*.exe"), ("Все файлы", "*.*")],
+        )
+        if path:
+            self.compiler_var.set(path)
+
+    def choose_icon(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Выберите изображение для иконки приложения",
+            filetypes=[
+                ("Изображения для иконки", "*.png *.jpg *.jpeg *.bmp *.ico"),
+                ("PNG", "*.png"), ("JPEG", "*.jpg *.jpeg"), ("BMP", "*.bmp"),
+                ("ICO", "*.ico"), ("Все файлы", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        source = Path(path)
+        try:
+            config_folder = self._config_path().parent / "icons"
+            digest = hashlib.sha256(
+                f"{source.resolve()}|{source.stat().st_size}|{source.stat().st_mtime_ns}".encode("utf-8")
+            ).hexdigest()[:12]
+            destination = config_folder / f"{source.stem[:48]}_{digest}.ico"
+            convert_image_to_ico(source, destination)
+            self.icon_var.set(str(destination))
+            self.use_icon_var.set(True)
+            self.icon_status_var.set(f"Готово: {destination.name} · 16, 24, 32, 48, 64, 128, 256 px")
+            self._save_settings()
+            self._append_log(f"Иконка преобразована в ICO: {destination}", "success")
+        except Exception as exc:
+            messagebox.showerror("Конвертатор иконок", str(exc))
+
+    def clear_icon(self) -> None:
+        self.icon_var.set("")
+        self.use_icon_var.set(False)
+        self.icon_status_var.set("Иконка не выбрана")
+        self._save_settings()
+
+    def choose_output_dir(self) -> None:
+        path = filedialog.askdirectory(title="Куда сохранить готовый EXE?")
+        if path:
+            self.output_dir_var.set(path)
+
+    def clear_log(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    def _save_log_snapshot(self, *, output_path: Path | None) -> None:
+        """Save the visible build log beside the intended output file."""
+        if output_path is None:
+            return
+        log_path = output_path.with_name(f"{output_path.stem}.build.log")
+        text = self.log_text.get("1.0", "end-1c")
+        if not text.strip():
+            return
+        try:
+            temporary = log_path.with_name(f".{log_path.name}.{os.getpid()}.tmp")
+            temporary.write_text(text + "\n", encoding="utf-8")
+            os.replace(temporary, log_path)
+            self._append_log(f"Журнал сохранён: {log_path}", "success")
+        except OSError as exc:
+            self._append_log(f"Не удалось сохранить журнал: {exc}", "error")
+
+    def check_tools(self) -> None:
+        if self.is_building:
+            return
+        self._begin_busy("Проверяем компиляторы и SDK…")
+        self._queue_log("Проверка доступных инструментов сборки…")
+        python_value = self.python_var.get()
+        compiler_value = self.compiler_var.get()
+        threading.Thread(target=self._check_tools_worker, args=(python_value, compiler_value), daemon=True).start()
+
+    def _check_tools_worker(self, python_value: str = "", compiler_value: str = "") -> None:
+        lines: list[str] = []
+        if os.name != "nt":
+            lines.append("! Сейчас запущена не Windows: Python EXE-сборка и Windows Resource Compiler требуют Windows-среду.")
+        checks = [
+            ("Python", resolve_executable(python_value)),
+            ("C compiler", resolve_executable(compiler_value) if compiler_value.strip() else resolve_executable("gcc") or resolve_executable("clang") or resolve_executable("cl")),
+            ("C++ compiler", resolve_executable("g++") or resolve_executable("clang++") or resolve_executable("cl")),
+            ("Go SDK", resolve_executable("go")),
+            ("Rust Cargo", resolve_executable("cargo")),
+            ("Rust compiler", resolve_executable("rustc")),
+            (".NET SDK", resolve_executable("dotnet")),
+            ("NASM assembler", resolve_executable("nasm")),
+            ("MASM x86", resolve_executable("ml")),
+            ("MASM x64", resolve_executable("ml64")),
+            ("GNU assembler x86", resolve_executable("i686-w64-mingw32-as")),
+            ("GNU assembler x64", resolve_executable("x86_64-w64-mingw32-as")),
+            ("GNU assembler ARM64", resolve_executable("aarch64-w64-mingw32-as")),
+            ("MinGW linker x86", resolve_executable("i686-w64-mingw32-gcc")),
+            ("MinGW linker x64", resolve_executable("x86_64-w64-mingw32-gcc")),
+            ("MinGW linker ARM64", resolve_executable("aarch64-w64-mingw32-gcc")),
+            ("Windows resource compiler (rc)", resolve_executable("rc")),
+            ("GNU resource compiler (windres)", resolve_executable("windres")),
+        ]
+        for arch, executable_name in WINDRES_TRIPLETS.items():
+            checks.append((f"windres для {arch}", resolve_executable(executable_name)))
+        for label, executable in checks:
+            if not executable:
+                lines.append(f"✗ {label}: не найден")
+                continue
+            version_args = [executable, "--version"]
+            if label == "Python":
+                version_args = [executable, "--version"]
+            elif label == ".NET SDK":
+                version_args = [executable, "--version"]
+            elif label == "Rust Cargo":
+                version_args = [executable, "--version"]
+            elif label == "Rust compiler":
+                version_args = [executable, "--version"]
+            elif label == "Go SDK":
+                version_args = [executable, "version"]
+            elif label.endswith("resource compiler (rc)"):
+                version_args = [executable, "/?" ]
+            elif label.endswith("resource compiler (windres)"):
+                version_args = [executable, "--version"]
+            try:
+                result = run_capture(version_args, timeout=8)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                lines.append(f"! {label}: {exc}")
+                continue
+            version = (result.stdout or result.stderr).strip().splitlines()
+            if result.returncode == 0 or version:
+                suffix = f" — {version[0][:100]}" if version else ""
+                lines.append(f"✓ {label}: {executable}{suffix}")
+            else:
+                lines.append(f"! {label}: найден, но не удалось получить версию")
+        python_exe = resolve_executable(python_value)
+        if python_exe:
+            try:
+                pyinstaller = run_capture([python_exe, "-m", "PyInstaller", "--version"], timeout=15)
+                if pyinstaller.returncode == 0 and pyinstaller_version_supported(pyinstaller.stdout.strip()):
+                    lines.append(f"✓ PyInstaller: {pyinstaller.stdout.strip()}")
+                elif pyinstaller.returncode == 0:
+                    lines.append(f"✗ PyInstaller {pyinstaller.stdout.strip()}: требуется версия 6.22.3–6.x (нажмите «PyInstaller»).")
+                else:
+                    lines.append("✗ PyInstaller: не установлен для выбранного Python (нажмите «PyInstaller»).")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                lines.append(f"! PyInstaller: {exc}")
+        self.events.put(("tools_checked", lines))
+
+    def prepare_python(self) -> None:
+        if self.is_building:
+            return
+        python_exe = resolve_executable(self.python_var.get())
+        if not python_exe:
+            messagebox.showerror("Python не найден", "Укажите путь к python.exe.")
+            return
+        if not messagebox.askyesno(
+            "Установить компонент Python-сборки",
+            "Приложение установит PyInstaller для выбранного Python. Сначала будет проверен локальный кэш пакетов; если его нет, установщик обратится к PyPI.\n\nПродолжить?",
+        ):
+            return
+        self.current_output_path = None
+        self._begin_busy("Установка PyInstaller…")
+        self._queue_log(f"Установка PyInstaller для: {python_exe}")
+        threading.Thread(target=self._prepare_python_worker, args=(python_exe,), daemon=True).start()
+
+    def _prepare_python_worker(self, python_exe: str) -> None:
+        try:
+            arch, _machine, version = python_architecture(python_exe)
+            if not python_version_supported(version):
+                raise RuntimeError(
+                    f"Нужен CPython 3.10.1–3.15.x. Выбранный интерпретатор: {version}. "
+                    "Версия 3.10.0 не поддерживается используемой версией PyInstaller."
+                )
+            dependency_root = runtime_dependency_root(
+                __file__,
+                frozen=bool(getattr(sys, "frozen", False)),
+                extraction_dir=getattr(sys, "_MEIPASS", None),
+                executable=sys.executable,
+            )
+            commands = pip_install_plan(
+                python_exe,
+                PYINSTALLER_REQUIREMENT,
+                arch,
+                version,
+                dependency_root,
+            )
+            last_error: Exception | None = None
+            for index, command in enumerate(commands):
+                if index == 0 and "--no-index" in command:
+                    self._queue_log("Установка PyInstaller из локального wheelhouse…")
+                elif index > 0:
+                    self._queue_log("Локального кэша недостаточно; пробую установить пакет из PyPI…")
+                try:
+                    self._run_streaming(command, cwd=dependency_root, env=os.environ.copy())
+                    self.events.put(("prepared",))
+                    return
+                except Exception as exc:
+                    last_error = exc
+                    if index == len(commands) - 1:
+                        raise
+                    self._queue_log(f"Офлайн-установка недоступна: {exc}", "warning")
+            raise RuntimeError(str(last_error or "Не удалось установить PyInstaller."))
+        except BuildCancelled:
+            self.events.put(("finished", False, None, True, None))
+        except Exception as exc:
+            self.events.put(("finished", False, None, False, str(exc)))
+
+    def _begin_busy(self, status: str) -> None:
+        self.is_building = True
+        self.cancel_event.clear()
+        self.build_button.configure(state="disabled")
+        self.cancel_button.configure(state="normal")
+        self.python_prepare_button.configure(state="disabled")
+        if hasattr(self, "check_tools_button"):
+            self.check_tools_button.configure(state="disabled")
+        self.status_var.set(status)
+        self.progress.start(12)
+
+    def start_build(self) -> None:
+        if self.is_building:
+            return
+        source_text = self.source_var.get().strip().strip('"')
+        source = Path(source_text).expanduser() if source_text else None
+        if source is None or not source.is_file():
+            messagebox.showerror("Исходный файл не выбран", "Выберите существующий исходный файл или файл проекта.")
+            return
+        language = detect_language(source)
+        if language is None:
+            messagebox.showerror("Формат не поддерживается", "Поддерживаются Python, C/C++, Go, Rust, C#/.NET, Visual Basic, F# и ASM.")
+            return
+        target = TARGETS.get(self.target_var.get())
+        if not target:
+            messagebox.showerror("Архитектура", "Выберите x86, x64 или ARM64.")
+            return
+        output_text = self.output_dir_var.get().strip().strip('"')
+        if not output_text:
+            messagebox.showerror("Папка результата", "Выберите папку, в которую сохранить EXE.")
+            return
+        try:
+            name = sanitize_exe_name(self.output_name_var.get() or suggested_output_name(source))
+            if self.append_arch_var.get():
+                name = sanitize_exe_name(f"{name}_{target}")
+            if self.version_info_var.get():
+                normalize_windows_version(self.file_version_var.get())
+                normalize_windows_version(self.product_version_var.get())
+            jobs = clamp_jobs(self.jobs_var.get())
+            self.jobs_var.set(jobs)
+        except ValueError as exc:
+            messagebox.showerror("Параметры результата", str(exc))
+            return
+        output_dir = Path(output_text).expanduser()
+        output = output_dir / f"{name}.exe"
+        if language == "Python" and not messagebox.askyesno(
+            "Подтвердите Python-сборку",
+            "Во время сборки может потребоваться загрузить компилятор C/C++ и вспомогательные компоненты. "
+            "Они нужны для создания самостоятельного Windows EXE.\n\nПродолжить?",
+        ):
+            return
+        companion_files = []
+        if self.zip_output_var.get():
+            companion_files.append(output.with_suffix(".zip"))
+        if self.checksum_var.get():
+            companion_files.append(Path(str(output) + ".sha256"))
+        existing = [path for path in [output, *companion_files] if path.exists()]
+        if existing and not messagebox.askyesno(
+            "Заменить существующие файлы?",
+            "Будут заменены только после успешной сборки:\n\n" + "\n".join(str(path) for path in existing),
+        ):
+            return
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            if not output_dir.is_dir():
+                raise OSError("Указанный путь не является папкой.")
+        except OSError as exc:
+            messagebox.showerror("Папка результата", str(exc))
+            return
+
+        config = {
+            "source": source.resolve(),
+            "language": language,
+            "target": target,
+            "output": output.resolve(),
+            "python": self.python_var.get().strip(),
+            "compiler": self.compiler_var.get().strip(),
+            "assembler": self.assembler_var.get().strip() or "NASM",
+            "extra_args": self.extra_args_var.get().strip(),
+            "no_console": self.no_console_var.get(),
+            "require_admin": self.require_admin_var.get(),
+            "optimize": self.optimize_var.get(),
+            "validate_arch": self.validate_arch_var.get(),
+            "icon": Path(self.icon_var.get()) if self.use_icon_var.get() and self.icon_var.get().strip() else None,
+            "jobs": jobs,
+            "zip_output": self.zip_output_var.get(),
+            "checksum": self.checksum_var.get(),
+            "keep_build_files": self.keep_build_files_var.get(),
+            "version_info": self.version_info_var.get(),
+            "file_version": normalize_windows_version(self.file_version_var.get()) if self.version_info_var.get() else "1.0.0.0",
+            "product_version": normalize_windows_version(self.product_version_var.get()) if self.version_info_var.get() else "1.0.0.0",
+            "product_name": self.product_name_var.get().strip() or name,
+            "company_name": self.company_name_var.get().strip(),
+            "file_description": self.file_description_var.get().strip() or name,
+            "copyright": self.copyright_var.get().strip(),
+            "original_filename": output.name,
+        }
+        if self.use_icon_var.get() and not config_icon_valid(config["icon"]):
+            messagebox.showerror("Иконка не найдена", "Выбранная ICO-иконка недоступна. Выберите изображение ещё раз или отключите использование иконки.")
+            return
+        if self.require_admin_var.get() and os.name != "nt":
+            messagebox.showerror("Параметр Windows", "Запрос прав администратора через UAC доступен при сборке Windows EXE на Windows.")
+            return
+        if self.require_admin_var.get() and not messagebox.askyesno(
+            "Встроить запрос прав администратора?",
+            "При каждом запуске готового EXE Windows будет показывать запрос UAC. "
+            "После подтверждения приложение получит повышенные права. Включайте это только для программ, которым доверяете.\n\nПродолжить?",
+        ):
+            return
+        self.current_output_path = output
+        self.copy_button.configure(state="disabled")
+        self.open_button.configure(state="disabled")
+        self.copy_path_button.configure(state="disabled")
+        self._begin_busy("Сборка выполняется…")
+        if self.clear_log_before_build_var.get():
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            self.log_text.configure(state="disabled")
+        self._queue_log(f"Easy EXE Builder {APP_VERSION}")
+        self._queue_log(f"Источник: {source}")
+        self._queue_log(f"Тип: {language}")
+        self._queue_log(f"Цель: Windows {target}")
+        self._queue_log(f"Параллельных задач: {jobs}")
+        self._queue_log(f"Результат: {output}")
+        if self.zip_output_var.get():
+            self._queue_log("Дополнительно: ZIP-пакет")
+        if self.checksum_var.get():
+            self._queue_log("Дополнительно: SHA-256")
+        if self.version_info_var.get():
+            self._queue_log(f"Версия файла: {config['file_version']} · Продукт: {config['product_name']}")
+        self._queue_log("=" * 64)
+        threading.Thread(target=self._build_worker, args=(config,), daemon=True).start()
+
+    def _build_worker(self, config: dict[str, Any]) -> None:
+        staging_dir: Path | None = None
+        final_path: Path = config["output"]
+        try:
+            staging_dir = Path(tempfile.mkdtemp(prefix=".easyexebuilder_", dir=str(final_path.parent)))
+            staged_exe = staging_dir / final_path.name
+            self._queue_log(f"Временная папка: {staging_dir}")
+            language = config["language"]
+            if language == "Python":
+                self._build_python(config, staged_exe, staging_dir)
+            elif language in {"C", "C++"}:
+                self._build_cpp(config, staged_exe)
+            elif language == "Go":
+                self._build_go(config, staged_exe)
+            elif language == "Rust":
+                self._build_rust(config, staged_exe, staging_dir)
+            elif language in {"C#", "Visual Basic", "F#"}:
+                self._build_dotnet(config, staging_dir)
+            elif language == "Assembler":
+                self._build_assembler(config, staged_exe, staging_dir)
+            else:
+                raise RuntimeError("Для выбранного исходника не найден способ сборки.")
+
+            if self.cancel_event.is_set():
+                raise BuildCancelled()
+            if language in {"C#", "Visual Basic", "F#"}:
+                publish_dir = staging_dir / "publish"
+                preferred_candidates = [
+                    publish_dir / config["output"].name,
+                    publish_dir / f"{config['source'].stem}.exe",
+                ]
+                candidates = list(publish_dir.glob("*.exe"))
+                preferred = next((item for item in preferred_candidates if item.is_file()), None)
+                if preferred:
+                    staged_exe = preferred
+                elif len(candidates) == 1:
+                    staged_exe = candidates[0]
+                else:
+                    names = ", ".join(p.name for p in candidates[:8]) or "не найдено"
+                    raise RuntimeError(f"Не удалось однозначно определить главный EXE .NET-проекта. Найдено: {names}")
+            if not staged_exe.is_file() or staged_exe.stat().st_size == 0:
+                raise RuntimeError("Компилятор завершился без ошибки, но готовый EXE не найден. Проверьте журнал и настройки проекта.")
+            if config.get("validate_arch", True):
+                validate_pe_architecture(staged_exe, config["target"])
+                self._queue_log(f"Проверка EXE: PE-архитектура соответствует {config['target']}.", "success")
+            if self.cancel_event.is_set():
+                raise BuildCancelled()
+
+            temporary_final = final_path.with_name(f".{final_path.name}.{os.getpid()}.{threading.get_ident()}.building")
+            try:
+                shutil.copy2(staged_exe, temporary_final)
+                os.replace(temporary_final, final_path)
+            finally:
+                temporary_final.unlink(missing_ok=True)
+            self._queue_log(f"Готовый EXE сохранён: {final_path}", "success")
+
+            if config.get("zip_output"):
+                try:
+                    zip_path = create_exe_zip(final_path, final_path.with_suffix(".zip"))
+                    self._queue_log(f"ZIP-пакет создан: {zip_path}", "success")
+                except Exception as exc:
+                    self._queue_log(f"Не удалось создать ZIP-пакет: {exc}", "error")
+
+            if config.get("checksum"):
+                try:
+                    checksum_path = write_sha256_file(final_path)
+                    self._queue_log(f"SHA-256 создан: {checksum_path}", "success")
+                except Exception as exc:
+                    self._queue_log(f"Не удалось создать SHA-256: {exc}", "error")
+
+            self.events.put(("finished", True, str(final_path), False, None))
+        except BuildCancelled:
+            self.events.put(("finished", False, None, True, None))
+        except Exception as exc:
+            self._queue_log(str(exc), "error")
+            self.events.put(("finished", False, None, False, str(exc)))
+        finally:
+            if staging_dir and staging_dir.exists():
+                if config.get("keep_build_files"):
+                    preserved = final_path.with_name(f"{final_path.stem}_build_files")
+                    if preserved.exists():
+                        stamp = __import__("datetime").datetime.now().strftime("%Y%m%d_%H%M%S")
+                        preserved = final_path.with_name(f"{final_path.stem}_build_files_{stamp}_{os.getpid()}")
+                    try:
+                        staging_dir.rename(preserved)
+                        self._queue_log(f"Временные файлы сохранены: {preserved}", "success")
+                    except OSError as exc:
+                        self._queue_log(f"Не удалось сохранить временные файлы: {exc}", "error")
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+                else:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def _build_python(self, config: dict[str, Any], output: Path, staging_dir: Path) -> None:
+        if os.name != "nt":
+            raise RuntimeError("Сборка Windows EXE из Python-файла выполняется на Windows. Запустите Builder на компьютере с Windows.")
+        python_exe = resolve_executable(config["python"])
+        if not python_exe:
+            raise RuntimeError("Python не найден. Укажите правильный путь к python.exe.")
+        arch, machine, version = python_architecture(python_exe)
+        self._queue_log(f"Python {version} · {machine} · {arch}")
+        if not python_version_supported(version):
+            raise RuntimeError(
+                f"Для этой версии Python-сборщика нужен CPython 3.10.1–3.15.x. Найдено: {version}. "
+                "Обновите выбранный интерпретатор Python."
+            )
+        if arch != config["target"]:
+            raise RuntimeError(
+                f"Выбран Python архитектуры {arch}, а нужна {config['target']}. "
+                "PyInstaller собирает под архитектуру выбранного интерпретатора. "
+                "Выберите Python нужной разрядности; переключение целевой архитектуры само по себе её не меняет. Для PyInstaller нужен CPython 3.10.1–3.15.x."
+            )
+        check = run_capture([python_exe, "-m", "PyInstaller", "--version"], timeout=30)
+        if check.returncode != 0:
+            raise RuntimeError("PyInstaller не установлен для выбранного Python. Нажмите «PyInstaller» рядом с путём интерпретатора и повторите сборку.")
+        installed_version = check.stdout.strip()
+        if not pyinstaller_version_supported(installed_version):
+            raise RuntimeError(
+                f"Установлен PyInstaller {installed_version or 'неизвестной версии'}, а проекту нужна версия 6.22.3–6.x. "
+                "Нажмите «PyInstaller», чтобы обновить пакет."
+            )
+        self._queue_log(f"PyInstaller: {installed_version}")
+
+        version_file: Path | None = None
+        if config.get("version_info"):
+            version_file = staging_dir / "pyinstaller_version_info.txt"
+            version_file.write_text(pyinstaller_version_file(config), encoding="utf-8")
+
+        command = build_pyinstaller_command(
+            python_exe=python_exe,
+            source=Path(config["source"]),
+            output=output,
+            staging_dir=staging_dir,
+            config=config,
+            version_file=version_file,
+        )
+        self._queue_log("Движок Python: PyInstaller · one-file EXE")
+        self._run_streaming(command, cwd=config["source"].parent, env=os.environ.copy())
+
+        built_exe = staging_dir / "pyinstaller_dist" / output.name
+        if not built_exe.is_file():
+            candidates = list((staging_dir / "pyinstaller_dist").glob("*.exe")) if (staging_dir / "pyinstaller_dist").is_dir() else []
+            if len(candidates) == 1:
+                built_exe = candidates[0]
+            else:
+                names = ", ".join(path.name for path in candidates[:8]) or "не найдено"
+                raise RuntimeError(f"PyInstaller завершился, но ожидаемый EXE не найден в папке результата. Найдено: {names}")
+        if built_exe.resolve() != output.resolve():
+            shutil.copy2(built_exe, output)
+
+    def _build_cpp(self, config: dict[str, Any], output: Path) -> None:
+        source: Path = config["source"]
+        target: str = config["target"]
+        compiler_value = config["compiler"].strip() or ("gcc" if source.suffix.lower() == ".c" else "g++")
+        compiler = resolve_executable(compiler_value)
+        if not compiler:
+            raise RuntimeError(
+                f"Компилятор «{compiler_value}» не найден. Установите Windows C/C++ toolchain для цели {target} "
+                "или укажите путь к gcc, g++, clang либо cl.exe."
+            )
+        base = Path(compiler).name.lower()
+        is_msvc = base in {"cl", "cl.exe", "clang-cl", "clang-cl.exe"}
+        is_clang = "clang" in base
+        extra = shlex.split(config["extra_args"], posix=(os.name != "nt")) if config["extra_args"] else []
+        self._queue_log(f"Компилятор: {compiler}")
+        resource_file = self._prepare_windows_resource(config, output.parent, msvc=is_msvc)
+        if is_msvc:
+            env_arch = os.environ.get("VSCMD_ARG_TGT_ARCH", "").lower()
+            normalized = {"x86": "x86", "x64": "x64", "arm64": "arm64"}.get(env_arch)
+            if normalized != target:
+                raise RuntimeError(
+                    "Среда Visual Studio не настроена на выбранную архитектуру. "
+                    "Откройте Developer Command Prompt / Developer PowerShell для нужной цели и запустите Builder оттуда."
+                )
+            args = [compiler, "/nologo"]
+            if config.get("optimize", True):
+                args.append("/O2")
+            if source.suffix.lower() != ".c":
+                args.append("/EHsc")
+            args.extend(extra)
+            args.append(str(source))
+            if resource_file:
+                args.append(str(resource_file))
+            args.extend([f"/Fe:{output}", "/link"])
+            args.append("/SUBSYSTEM:WINDOWS" if config.get("no_console") else "/SUBSYSTEM:CONSOLE")
+        elif is_clang or "gcc" in base or "g++" in base:
+            if is_clang:
+                probe = run_capture([compiler, "-dumpmachine"], timeout=10)
+                machine = probe.stdout.strip()
+                self._queue_log(f"Цель Clang: {machine or 'не определена'}")
+                msvc_env = bool(os.environ.get("VSCMD_ARG_TGT_ARCH")) or bool(os.environ.get("VCINSTALLDIR"))
+                triple = CLANG_TARGET_MSVC[target] if msvc_env else CLANG_TARGET_GNU[target]
+                if msvc_env:
+                    raise RuntimeError("Для clang-cl/MSVC используйте clang-cl.exe, а не clang.exe, либо MinGW-совместимый Windows target.")
+                args = [compiler, f"--target={triple}"]
+                self._queue_log(f"Целевая платформа Clang: {triple}. Нужны linker, SDK и системные библиотеки.")
+            else:
+                probe = run_capture([compiler, "-dumpmachine"], timeout=10)
+                machine = probe.stdout.strip()
+                self._queue_log(f"Цель компилятора: {machine or 'не определена'}")
+                arch = machine_arch(machine)
+                is_windows = any(token in machine.lower() for token in ("mingw", "windows", "win32", "msvc"))
+                if not is_windows or arch != target:
+                    raise RuntimeError(
+                        f"Этот компилятор настроен на «{machine or 'неизвестную платформу'}», а нужна Windows {target}. "
+                        "Выберите соответствующий MinGW cross-compiler или Clang с Windows SDK."
+                    )
+                args = [compiler]
+            if config.get("optimize", True):
+                args.extend(["-O2", "-s"])
+            if source.suffix.lower() in {".cpp", ".cc", ".cxx", ".c++"}:
+                args.append("-std=c++17")
+            args.extend(extra)
+            if resource_file:
+                args.append(str(resource_file))
+            if config.get("no_console"):
+                args.append("-mwindows")
+            args.extend([str(source), "-o", str(output)])
+        else:
+            raise RuntimeError(f"Неподдерживаемый тип компилятора: {base}. Используйте GCC, G++, Clang или MSVC.")
+        self._run_streaming(args, cwd=source.parent, env=os.environ.copy())
+
+    def _prepare_windows_resource(self, config: dict[str, Any], staging_dir: Path, *, msvc: bool) -> Path | None:
+        icon_path: Path | None = config.get("icon")
+        require_admin = bool(config.get("require_admin"))
+        version_info = bool(config.get("version_info"))
+        if not icon_path and not require_admin and not version_info:
+            return None
+        if os.name != "nt":
+            raise RuntimeError("Добавление иконки или UAC-манифеста поддерживается при сборке Windows EXE на Windows.")
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = staging_dir / "app.manifest"
+        manifest_path.write_text(windows_manifest(require_admin), encoding="utf-8")
+        rc_lines: list[str] = []
+        if icon_path:
+            escaped_icon = str(icon_path.resolve()).replace("\\", "/").replace('"', '\\"')
+            rc_lines.append(f'IDI_APP ICON "{escaped_icon}"')
+        if require_admin:
+            escaped_manifest = str(manifest_path.resolve()).replace("\\", "/").replace('"', '\\"')
+            rc_lines.append(f'1 24 "{escaped_manifest}"')
+        if version_info:
+            rc_lines.append(windows_version_info_resource(config))
+        rc_path = staging_dir / "app_resources.rc"
+        rc_path.write_text("#pragma code_page(65001)\n" + "\n".join(rc_lines) + "\n", encoding="utf-8")
+
+        if msvc:
+            rc = resolve_executable("rc")
+            if not rc:
+                raise RuntimeError("Для иконки/UAC с MSVC не найден rc.exe. Запустите Builder из Developer Command Prompt с Windows SDK.")
+            output = staging_dir / "app_resources.res"
+            self._run_streaming([rc, "/nologo", f"/fo{output}", str(rc_path)], cwd=staging_dir, env=os.environ.copy())
+        else:
+            target = config["target"]
+            prefixed = resolve_executable(WINDRES_TRIPLETS[target])
+            generic = resolve_executable("windres")
+            windres = prefixed or generic
+            if not windres:
+                raise RuntimeError(
+                    "Для встраивания иконки/UAC в этот Windows EXE нужен windres (GNU Binutils) "
+                    f"или соответствующий {WINDRES_TRIPLETS[target]}. Без него отключите иконку и права администратора."
+                )
+            if not prefixed:
+                host = machine_arch(platform.machine())
+                if host != target:
+                    raise RuntimeError(
+                        f"Найден только обычный windres для архитектуры хоста ({host or 'не определена'}), "
+                        f"а собирается {target}. Установите {WINDRES_TRIPLETS[target]} для кросс-сборки ресурсов."
+                    )
+            output = staging_dir / "app_resources.o"
+            self._run_streaming([windres, "-i", str(rc_path), "-o", str(output)], cwd=staging_dir, env=os.environ.copy())
+        if not output.is_file() or output.stat().st_size == 0:
+            raise RuntimeError("Компилятор ресурсов не создал файл с иконкой/манифестом.")
+        self._queue_log(f"Windows resources embedded: {output.name}", "success")
+        return output
+
+    def _build_go(self, config: dict[str, Any], output: Path) -> None:
+        go_exe = resolve_executable("go")
+        if not go_exe:
+            raise RuntimeError("Go не найден в PATH. Установите Go и перезапустите Builder.")
+        version = run_capture([go_exe, "version"], timeout=15)
+        self._queue_log(version.stdout.strip() or "Go найден")
+        source: Path = config["source"]
+        module_file = source if source.name.lower() == "go.mod" else find_parent_file(source, "go.mod")
+        if module_file:
+            cwd = module_file.parent
+            if source.name.lower() == "go.mod":
+                package_arg = "."
+            else:
+                relative_package = source.parent.relative_to(cwd).as_posix()
+                package_arg = "." if relative_package == "." else f"./{relative_package}"
+        else:
+            cwd = source.parent
+            package_arg = "."
+        env = os.environ.copy()
+        goarch = GO_ARCH[config["target"]]
+        env.update({"GOOS": "windows", "GOARCH": goarch, "CGO_ENABLED": "0"})
+        if not module_file:
+            env["GO111MODULE"] = "off"
+        ldflags: list[str] = []
+        if config.get("optimize", True):
+            ldflags.extend(["-s", "-w"])
+        if config.get("no_console"):
+            ldflags.append("-H=windowsgui")
+        command = [go_exe, "build", "-trimpath", "-p", str(config.get("jobs", 1))]
+        if ldflags:
+            command.append("-ldflags=" + " ".join(ldflags))
+        command.extend(["-o", str(output), package_arg])
+        resource_obj = self._prepare_windows_resource(config, output.parent, msvc=False)
+        temporary_syso: Path | None = None
+        try:
+            if resource_obj:
+                # Go includes .syso object resources located in the main package directory.
+                suffix = "386" if goarch == "386" else goarch
+                resource_package_dir = cwd if source.name.lower() == "go.mod" else source.parent
+                temporary_syso = resource_package_dir / f"zz_easyexebuilder_{os.getpid()}_{threading.get_ident()}_windows_{suffix}.syso"
+                shutil.copy2(resource_obj, temporary_syso)
+            self._queue_log(f"Go target: GOOS=windows · GOARCH={goarch} · CGO_ENABLED=0")
+            self._queue_log("Собирается пакет каталога целиком, чтобы включить остальные файлы этого пакета.")
+            self._run_streaming(command, cwd=cwd, env=env)
+        finally:
+            if temporary_syso:
+                temporary_syso.unlink(missing_ok=True)
+
+    def _build_rust(self, config: dict[str, Any], output: Path, staging_dir: Path) -> None:
+        source: Path = config["source"]
+        target = RUST_TARGET[config["target"]]
+        resource_file = self._prepare_windows_resource(config, staging_dir, msvc=True)
+        rust_env = os.environ.copy()
+        cargo_flags: list[str] = []
+        if config.get("optimize", True):
+            cargo_flags.extend(["-C", "strip=symbols"])
+        if config.get("no_console"):
+            cargo_flags.extend(["-C", "link-arg=/SUBSYSTEM:WINDOWS"])
+        if resource_file:
+            cargo_flags.extend(["-C", f"link-arg={resource_file.as_posix()}"])
+        if cargo_flags:
+            encoded = [item for item in rust_env.get("CARGO_ENCODED_RUSTFLAGS", "").split("\x1f") if item]
+            existing_rustflags = rust_env.get("RUSTFLAGS", "").strip()
+            if existing_rustflags:
+                try:
+                    encoded.extend(shlex.split(existing_rustflags, posix=True))
+                except ValueError as exc:
+                    raise RuntimeError(f"Не удалось разобрать существующий RUSTFLAGS: {exc}") from exc
+            encoded.extend(cargo_flags)
+            rust_env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(encoded)
+        if source.name.lower() == "cargo.toml":
+            cargo = resolve_executable("cargo")
+            if not cargo:
+                raise RuntimeError("Cargo не найден. Установите Rust toolchain с Cargo.")
+            metadata = run_capture([cargo, "metadata", "--no-deps", "--format-version", "1", "--manifest-path", str(source)], cwd=source.parent, timeout=45)
+            if metadata.returncode != 0:
+                raise RuntimeError(clean_process_error(metadata) or "Не удалось прочитать Cargo.toml.")
+            try:
+                data = json.loads(metadata.stdout)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"Cargo вернул некорректные данные проекта: {exc}") from exc
+            packages = data.get("packages", [])
+            package = next((p for p in packages if Path(p.get("manifest_path", "")).resolve() == source.resolve()), None)
+            if package is None:
+                default_members = set(data.get("workspace_default_members", []))
+                default_packages = [p for p in packages if p.get("id") in default_members]
+                if len(default_packages) == 1:
+                    package = default_packages[0]
+                elif len(default_packages) > 1:
+                    raise RuntimeError("В Cargo workspace несколько приложений. Выберите Cargo.toml конкретного приложения.")
+            if package is None and len(packages) == 1:
+                package = packages[0]
+            if package is None:
+                raise RuntimeError("В Cargo workspace несколько проектов. Выберите Cargo.toml конкретного приложения.")
+            binary_targets = [item for item in package.get("targets", []) if "bin" in item.get("kind", [])]
+            if not binary_targets:
+                raise RuntimeError("В Cargo-проекте нет исполняемой цели [bin]. Добавьте binary target в Cargo.toml.")
+            preferred = [item for item in binary_targets if item.get("name", "").lower() == config["output"].stem.lower()]
+            if len(preferred) == 1:
+                selected_binary = preferred[0]
+            elif len(binary_targets) == 1:
+                selected_binary = binary_targets[0]
+            else:
+                names = ", ".join(item.get("name", "?") for item in binary_targets)
+                raise RuntimeError(f"В Cargo-проекте несколько исполняемых целей: {names}. Укажите в поле имени EXE имя одной из целей.")
+            bin_name = selected_binary.get("name")
+            package_name = package.get("name", "")
+            self._queue_log(f"Rust / Cargo · target {target} · package {package_name} · binary {bin_name}")
+            self._run_streaming(
+                [cargo, "build", "--release", "-j", str(config.get("jobs", 1)), "--target", target, "--manifest-path", str(source), "--package", package_name, "--bin", bin_name],
+                cwd=source.parent,
+                env=rust_env,
+            )
+            target_directory = Path(data.get("target_directory") or (source.parent / "target"))
+            expected = target_directory / target / "release" / f"{bin_name}.exe"
+            if not expected.is_file():
+                raise RuntimeError(
+                    f"Cargo не создал ожидаемый файл: {expected}. Убедитесь, что установлен Rust target {target} и linker."
+                )
+            shutil.copy2(expected, output)
+        else:
+            rustc = resolve_executable("rustc")
+            if not rustc:
+                raise RuntimeError("rustc не найден в PATH. Установите Rust toolchain.")
+            self._queue_log(f"rustc target: {target}")
+            rustc_command = [rustc, "--edition=2021", "--target", target]
+            if config.get("optimize", True):
+                rustc_command.extend(["-O", "-C", "strip=symbols"])
+            if config.get("no_console"):
+                rustc_command.extend(["-C", "link-arg=/SUBSYSTEM:WINDOWS"])
+            if resource_file:
+                rustc_command.extend(["-C", f"link-arg={resource_file}"])
+            rustc_command.extend(["-o", str(output), str(source)])
+            self._run_streaming(rustc_command, cwd=source.parent, env=rust_env)
+
+    def _build_dotnet(self, config: dict[str, Any], staging_dir: Path) -> None:
+        dotnet = resolve_executable("dotnet")
+        if not dotnet:
+            raise RuntimeError(".NET SDK не найден в PATH. Установите .NET SDK 8.0 или новее.")
+        source: Path = config["source"]
+        suffix = source.suffix.lower()
+        if suffix in {".cs", ".vb", ".fs"}:
+            sdk_result = run_capture([dotnet, "--list-sdks"], timeout=15)
+            if sdk_result.returncode != 0:
+                raise RuntimeError(clean_process_error(sdk_result) or "Не удалось определить установленный .NET SDK.")
+            tfm = dotnet_target_framework(sdk_result.stdout)
+            project_dir = staging_dir / "generated_project"
+            project_ext = {".cs": ".csproj", ".vb": ".vbproj", ".fs": ".fsproj"}[suffix]
+            project = generate_dotnet_project(
+                source, project_dir / f"{config['output'].stem}{project_ext}",
+                config["output"].stem, tfm, bool(config.get("no_console")),
+            )
+            self._queue_log(f"Создан временный .NET-проект: {project.name} · target {tfm}")
+        else:
+            project = source
+            expected_project_ext = {"C#": ".csproj", "Visual Basic": ".vbproj", "F#": ".fsproj"}.get(config["language"])
+            if project.suffix.lower() != expected_project_ext:
+                raise RuntimeError(f"Для {config['language']} выберите корректный файл проекта {expected_project_ext} или исходник соответствующего языка.")
+        rid = DOTNET_RID[config["target"]]
+        publish_dir = staging_dir / "publish"
+        publish_dir.mkdir(parents=True, exist_ok=True)
+        self._queue_log(f".NET publish target: {rid}")
+        command = [
+            dotnet, "publish", str(project),
+            "--configuration", "Release",
+            "--runtime", rid,
+            "--self-contained", "true",
+            f"-maxcpucount:{config.get('jobs', 1)}",
+            "-p:PublishSingleFile=true",
+            "-p:IncludeNativeLibrariesForSelfExtract=true",
+            "--output", str(publish_dir),
+        ]
+        if config.get("no_console"):
+            command.append("-p:OutputType=WinExe")
+        if config.get("optimize", True):
+            command.extend(["-p:DebugType=None", "-p:DebugSymbols=false"])
+        if config.get("icon"):
+            command.append(f"-p:ApplicationIcon={config['icon']}")
+        if config.get("require_admin"):
+            manifest = staging_dir / "app.manifest"
+            manifest.write_text(windows_manifest(True), encoding="utf-8")
+            command.append(f"-p:ApplicationManifest={manifest}")
+        if config.get("version_info"):
+            command.extend([
+                f"-p:Version={config['product_version']}",
+                f"-p:InformationalVersion={config['product_version']}",
+                f"-p:AssemblyVersion={config['file_version']}",
+                f"-p:FileVersion={config['file_version']}",
+                f"-p:Product={config['product_name']}",
+                f"-p:Description={config['file_description']}",
+            ])
+            if config.get("company_name"):
+                command.append(f"-p:Company={config['company_name']}")
+            if config.get("copyright"):
+                command.append(f"-p:Copyright={config['copyright']}")
+        self._run_streaming(command, cwd=project.parent, env=os.environ.copy())
+
+    def _resolve_assembler_gcc(self, target: str, override: str = "") -> str:
+        candidates = [override] if override else list(mingw_gcc_candidates(target))
+        for candidate in candidates:
+            executable = resolve_executable(candidate)
+            if not executable:
+                continue
+            probe = run_capture([executable, "-dumpmachine"], timeout=10)
+            machine = probe.stdout.strip()
+            arch = machine_arch(machine)
+            is_windows = any(token in machine.lower() for token in ("mingw", "windows", "win32"))
+            if arch == target and is_windows:
+                return executable
+            if override:
+                raise RuntimeError(
+                    f"Компоновщик «{candidate}» настроен на «{machine or 'неизвестную цель'}», "
+                    f"а нужна Windows {target}. Укажите подходящий MinGW cross-compiler."
+                )
+        raise RuntimeError(
+            f"Не найден Windows GCC-компоновщик для {target}. Установите {MINGW_PREFIX[target]}-gcc "
+            "или укажите путь к подходящему cross-compiler в поле «Компоновщик GCC»."
+        )
+
+    def _build_assembler(self, config: dict[str, Any], output: Path, staging_dir: Path) -> None:
+        source: Path = config["source"]
+        target: str = config["target"]
+        flavor = config.get("assembler", "NASM")
+        obj = staging_dir / "program.obj"
+        self._queue_log(f"Ассемблер: {flavor} · цель Windows {target}")
+
+        if flavor == "NASM":
+            if target == "arm64":
+                raise RuntimeError("NASM не поддерживает Windows ARM64. Для ARM64 выберите GNU GAS и используйте ARM64 GAS-синтаксис.")
+            nasm = resolve_executable("nasm")
+            if not nasm:
+                raise RuntimeError("NASM не найден. Установите NASM и добавьте nasm.exe в PATH.")
+            fmt = "win32" if target == "x86" else "win64"
+            self._run_streaming([nasm, "-f", fmt, "-o", str(obj), str(source)], cwd=source.parent, env=os.environ.copy())
+            linker = self._resolve_assembler_gcc(target, config.get("compiler", ""))
+            self._queue_log(f"Компоновщик: {linker}")
+            resource = self._prepare_windows_resource(config, staging_dir, msvc=False)
+            command = [linker]
+            if config.get("optimize", True):
+                command.extend(["-s", "-Wl,--gc-sections"])
+            if config.get("no_console"):
+                command.append("-mwindows")
+            command.append(str(obj))
+            if resource:
+                command.append(str(resource))
+            command.extend(["-o", str(output)])
+            self._run_streaming(command, cwd=source.parent, env=os.environ.copy())
+            self._queue_log("NASM: исходник должен экспортировать main (консоль) или WinMain (GUI) для CRT MinGW.")
+            return
+
+        if flavor == "GNU GAS":
+            linker = self._resolve_assembler_gcc(target, config.get("compiler", ""))
+            self._queue_log(f"GNU toolchain: {linker}")
+            resource = self._prepare_windows_resource(config, staging_dir, msvc=False)
+            command = [linker, "-c", "-x", "assembler-with-cpp" if source.suffix == ".S" else "assembler", str(source), "-o", str(obj)]
+            self._run_streaming(command, cwd=source.parent, env=os.environ.copy())
+            link_command = [linker]
+            if config.get("optimize", True):
+                link_command.extend(["-s", "-Wl,--gc-sections"])
+            if config.get("no_console"):
+                link_command.append("-mwindows")
+            link_command.append(str(obj))
+            if resource:
+                link_command.append(str(resource))
+            link_command.extend(["-o", str(output)])
+            self._run_streaming(link_command, cwd=source.parent, env=os.environ.copy())
+            return
+
+        if flavor == "MASM":
+            if os.name != "nt":
+                raise RuntimeError("MASM доступен только в Windows Developer Command Prompt / Developer PowerShell.")
+            if target == "arm64":
+                raise RuntimeError("В этой версии поддержка MASM включена для x86 и x64. Для ARM64 используйте GNU GAS.")
+            assembler_name = "ml.exe" if target == "x86" else "ml64.exe"
+            assembler = resolve_executable(assembler_name)
+            linker_value = config.get("compiler", "").strip()
+            if linker_value and Path(linker_value.strip('"')).name.lower() not in {"cl", "cl.exe"}:
+                raise RuntimeError("Для MASM нужен компоновщик MSVC cl.exe. Очистите поле компоновщика или укажите cl.exe.")
+            linker = resolve_executable(linker_value or "cl.exe")
+            if not assembler:
+                raise RuntimeError(f"{assembler_name} не найден. Установите Visual Studio Build Tools и запустите Developer Command Prompt.")
+            if not linker:
+                raise RuntimeError("cl.exe не найден. Запустите Builder из Visual Studio Developer Command Prompt.")
+            env_arch = os.environ.get("VSCMD_ARG_TGT_ARCH", "").lower()
+            if env_arch and env_arch != target:
+                raise RuntimeError(f"Developer Command Prompt настроен на {env_arch}, а выбрана цель {target}. Откройте командную строку для нужной архитектуры.")
+            resource = self._prepare_windows_resource(config, staging_dir, msvc=True)
+            asm_args = [assembler, "/nologo", "/c"]
+            if target == "x86":
+                asm_args.append("/coff")
+            asm_args.extend([f"/Fo{obj}", str(source)])
+            self._run_streaming(asm_args, cwd=source.parent, env=os.environ.copy())
+            link_args = [linker, "/nologo", str(obj)]
+            if resource:
+                link_args.append(str(resource))
+            link_args.extend([f"/Fe:{output}", "/link", "/SUBSYSTEM:WINDOWS" if config.get("no_console") else "/SUBSYSTEM:CONSOLE"])
+            if config.get("optimize", True):
+                link_args.append("/OPT:REF")
+            self._run_streaming(link_args, cwd=source.parent, env=os.environ.copy())
+            return
+
+        raise RuntimeError(f"Неизвестный ассемблер: {flavor}. Выберите NASM, GNU GAS или MASM.")
+
+    def _run_streaming(self, command: list[str], cwd: Path, env: dict[str, str]) -> int:
+        self._queue_log("$ " + subprocess.list2cmdline(command))
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        process = subprocess.Popen(
+            command,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+        with self.process_lock:
+            self.active_process = process
+        try:
+            assert process.stdout is not None
+            with process.stdout:
+                for line in process.stdout:
+                    if line:
+                        self._queue_log(line.rstrip("\r\n"))
+                    if self.cancel_event.is_set() and process.poll() is None:
+                        self._terminate_process(process)
+            return_code = process.wait()
+        except Exception:
+            if process.poll() is None:
+                self._terminate_process(process)
+            raise
+        finally:
+            with self.process_lock:
+                if self.active_process is process:
+                    self.active_process = None
+        self._queue_log(f"Процесс завершился с кодом {return_code}.")
+        if self.cancel_event.is_set():
+            raise BuildCancelled()
+        if return_code != 0:
+            raise RuntimeError(f"Компилятор завершился с кодом {return_code}. Подробности смотрите в журнале выше.")
+        return return_code
+
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen[str]) -> None:
+        try:
+            process.terminate()
+            process.wait(timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+    def cancel_build(self) -> None:
+        if not self.is_building:
+            return
+        self.cancel_event.set()
+        self.status_var.set("Отмена сборки…")
+        with self.process_lock:
+            process = self.active_process
+        if process and process.poll() is None:
+            self._terminate_process(process)
+
+    def copy_output(self) -> None:
+        source = self.last_output
+        if not source or not source.is_file():
+            messagebox.showerror("Файл не найден", "Сначала успешно соберите EXE.")
+            self._disable_output_actions()
+            return
+        destination_dir = filedialog.askdirectory(title="Выберите папку, куда скопировать готовый EXE")
+        if not destination_dir:
+            return
+        destination = Path(destination_dir) / source.name
+        try:
+            if source.resolve() == destination.resolve():
+                messagebox.showinfo("Уже в этой папке", "Готовый EXE уже находится в выбранной папке.")
+                return
+            if destination.exists() and not messagebox.askyesno("Заменить файл?", f"{destination}\n\nЗаменить существующий файл?"):
+                return
+            shutil.copy2(source, destination)
+            self.status_var.set(f"Скопировано: {destination}")
+            messagebox.showinfo("Файл скопирован", f"Готовый EXE скопирован сюда:\n{destination}")
+        except OSError as exc:
+            messagebox.showerror("Не удалось скопировать файл", str(exc))
+
+    def open_output_folder(self) -> None:
+        if not self.last_output or not self.last_output.is_file():
+            messagebox.showerror("Файл не найден", "Сначала успешно соберите EXE.")
+            self._disable_output_actions()
+            return
+        folder = self.last_output.parent
+        try:
+            if os.name == "nt":
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except (OSError, AttributeError) as exc:
+            messagebox.showerror("Не удалось открыть папку", str(exc))
+
+    def copy_output_path(self) -> None:
+        if not self.last_output or not self.last_output.is_file():
+            messagebox.showerror("Файл не найден", "Сначала успешно соберите EXE.")
+            self._disable_output_actions()
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(str(self.last_output))
+        self.status_var.set("Путь к EXE скопирован в буфер обмена")
+
+    def _disable_output_actions(self) -> None:
+        self.copy_button.configure(state="disabled")
+        self.open_button.configure(state="disabled")
+        self.copy_path_button.configure(state="disabled")
+        self.last_output = None
+
+    def _on_close(self) -> None:
+        if self.is_building:
+            if not messagebox.askyesno("Сборка выполняется", "Отменить сборку и закрыть приложение?"):
+                return
+            self.cancel_event.set()
+            with self.process_lock:
+                process = self.active_process
+            if process and process.poll() is None:
+                self._terminate_process(process)
+        self._save_settings()
+        self.root.destroy()
+
+
+class BuildCancelled(Exception):
+    pass
+
+
+def main() -> None:
+    root = tk.Tk()
+    EasyExeBuilder(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
