@@ -33,7 +33,7 @@
 
 ## Запуск
 
-Главный файл проекта называется **`EasyExeBuilder.py`**.
+Главный файл проекта называется **`EasyExeBuilder_2.0.2.py`**.
 
 ### В PyCharm
 
@@ -41,12 +41,12 @@
 2. Откройте папку проекта в PyCharm.
 3. Выберите интерпретатор CPython 3.10.1–3.15.x.
 4. Убедитесь, что Tkinter доступен: выполните в терминале `python -m tkinter`.
-5. Откройте `EasyExeBuilder.py` и нажмите **Run**.
+5. Откройте `EasyExeBuilder_2.0.2.py` и нажмите **Run**.
 
 ### Из терминала
 
 ```powershell
-python EasyExeBuilder.py
+python EasyExeBuilder_2.0.2.py
 ```
 
 Дополнительные библиотеки для запуска главного окна не требуются, если Tkinter установлен вместе с Python.
@@ -223,7 +223,7 @@ else
 Запуск:
 
 ```powershell
-python -m py_compile EasyExeBuilder.py
+python -m py_compile EasyExeBuilder_2.0.2.py
 python -m unittest discover -s tests -v
 ```
 
@@ -245,5 +245,5 @@ python -m unittest discover -s tests -v
 ---
 
 **Версия приложения:** 2.0.2  
-**Главный файл:** `EasyExeBuilder.py`  
+**Главный файл:** `EasyExeBuilder_2.0.2.py`  
 **Язык документации:** русский
