@@ -1,4 +1,4 @@
-# Easy EXE Builder 2.0.2
+#  Easy EXE Builder 2.0.2
 
 Графическое приложение на Python для сборки Windows `.exe` из исходников и проектов Python, C/C++, Go, Rust, C#/.NET, Visual Basic, F# и Assembly.
 
